@@ -27,7 +27,8 @@ class CompatibilityKey {
   std::string kv_layout;             // KV/layout compatibility (for external KV refs)
   std::string runtime_format;        // runtime format/version
 
-  // Opaque extra axes, sorted for canonical ordering.
+  // Opaque extra axes. Their order does not matter: the identity and the
+  // comparisons use them sorted.
   std::vector<std::pair<std::string, std::string>> extra;
 
   bool operator==(const CompatibilityKey& o) const;

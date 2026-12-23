@@ -35,11 +35,17 @@ set(PREFIX_FABRIC_SOURCES
 
 add_library(prefix_fabric ${PREFIX_FABRIC_SOURCES})
 add_library(prefix_fabric::prefix_fabric ALIAS prefix_fabric)
+target_compile_features(prefix_fabric PUBLIC cxx_std_20)
+# A DLL build exports everything; there are no export annotations in the headers.
+set_target_properties(prefix_fabric PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(prefix_fabric PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_include_directories(prefix_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(prefix_fabric PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(prefix_fabric PUBLIC Threads::Threads)
 
 function(pf_set_warnings tgt)
   if(MSVC)
@@ -56,6 +62,15 @@ function(pf_set_warnings tgt)
 endfunction()
 
 pf_set_warnings(prefix_fabric)
+
+# A program of a DLL build finds the library next to the other build output.
+function(pf_find_dll test)
+  if(WIN32 AND BUILD_SHARED_LIBS)
+    set_tests_properties(${test} PROPERTIES ENVIRONMENT_MODIFICATION
+      "PATH=path_list_prepend:$<TARGET_FILE_DIR:prefix_fabric>")
+  endif()
+endfunction()
+
 if(WIN32)
   target_link_libraries(prefix_fabric PUBLIC ws2_32)
 endif()
@@ -65,6 +80,10 @@ include(GNUInstallDirs)
 # ---- CLI ----
 if(PREFIX_FABRIC_BUILD_CLI)
   add_executable(prefix-fabric cli/main.cpp)
+  if(MSVC)
+    # Command line and paths are UTF-8 whatever the system code page is.
+    target_sources(prefix-fabric PRIVATE cli/prefix-fabric.manifest)
+  endif()
   target_link_libraries(prefix-fabric PRIVATE prefix_fabric)
   pf_set_warnings(prefix-fabric)
 endif()
@@ -90,7 +109,9 @@ install(TARGETS prefix_fabric EXPORT prefix_fabric_targets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(TARGETS prefix-fabric RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(PREFIX_FABRIC_BUILD_CLI)
+  install(TARGETS prefix-fabric RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT prefix_fabric_targets FILE prefix_fabricTargets.cmake NAMESPACE prefix_fabric:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/prefix_fabric)
 

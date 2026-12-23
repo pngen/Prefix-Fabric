@@ -31,7 +31,7 @@ A `SegmentId` (the identity of a single segment) is the same 128-bit type and is
 - `runtime_format`
 - `extra` - opaque extra axes as key/value pairs, sorted for canonical ordering
 
-The key exposes a deterministic textual `Identity()` (a fixed field order with sorted `extra` pairs) and an `IdentityHash()` that is SHA-256 over that identity string. Prefix Fabric never infers compatibility; it only compares explicit keys. If a key omits the axes that would let semantically distinct token sequences be conflated - in particular `model` or `tokenizer` - `IsOverPermissive()` warns loudly. That warning is advisory; it never changes matching behavior, because Prefix Fabric deliberately does not guess what the caller meant.
+The key exposes a deterministic textual `Identity()` (a fixed field order with sorted `extra` pairs; a `|` inside a value is doubled and an extra name with a `:` in it carries its length, so two different keys never give the same text) and an `IdentityHash()` that is SHA-256 over that identity string. Prefix Fabric never infers compatibility; it only compares explicit keys. If a key omits the axes that would let semantically distinct token sequences be conflated - in particular `model` or `tokenizer` - `IsOverPermissive()` warns loudly. That warning is advisory; it never changes matching behavior, because Prefix Fabric deliberately does not guess what the caller meant.
 
 Identical logical inputs (namespace + compatibility identity + token sequence) therefore produce identical ids. That is the invariant that makes cross-process sharing, persistence, and cross-node agreement possible.
 
@@ -74,8 +74,8 @@ function CommonPrefix(a, a_off, b, b_off):
     return n
 
 function TrieInsert(t, tokens, refs, provenance):
-    if tokens.empty:
-        return t.root
+    if tokens.empty or a reference is malformed or the bounds leave no room:
+        return error            # nothing was changed
     node = t.root
     i = 0
     loop:
@@ -133,13 +133,15 @@ function LongestPrefixMatch(t, request):
     return PrefixMatch(node.id, node.token_count, matched_prefix, unmatched_suffix, exact)
 ```
 
+Nothing in the index recurses over the depth of a trie: walking, removing, saving, loading and destroying it use loops, so a long chain of prefixes needs no more stack than a flat one.
+
 ## Sharding and concurrency
 
-The index is split into a fixed number of shards. A compatibility identity maps to a shard by hashing its `IdentityHex()` string and taking the remainder modulo the shard count. A trie always lives in exactly one shard, so all operations on a particular compatibility identity contend on a single shard lock, and distinct identities usually run on distinct shards.
+The index is split into a fixed number of shards. A compatibility identity maps to a shard by hashing its `IdentityHex()` string and taking the remainder modulo the shard count. A trie always lives in exactly one shard, so all operations on a particular compatibility identity, lookups included, take turns on a single shard lock, and distinct identities usually run on distinct shards.
 
 Each shard owns a mutex. Two locks exist:
 
-- A per-shard mutex, which serializes structural mutation of the tries in that shard.
+- A per-shard mutex, which serializes the operations on the tries in that shard. A lookup takes it too, because it updates the access statistics.
 - A single `shared_mutex` (`id_mtx_`) guarding the id-to-location map (`id_index_`) that maps a `PrefixId` to its shard and trie key.
 
 **Lock ordering is a contract.** The directed order is: shard lock first, then the id mutex. Concretely:
@@ -147,7 +149,7 @@ Each shard owns a mutex. Two locks exist:
 - Mutation (`Insert`) takes the shard lock, and only while it is held does it take the id mutex (in `FinalizeNew`) to publish the new node's id.
 - Lookup-first operations (`Get`, `Path`, lineage, `Invalidate`, `Remove`) must first resolve the id to a location. That lookup takes the id mutex, copies out the (shard, key) pair, and releases the id mutex before the caller acquires the shard lock.
 
-So the id mutex is acquired only after the relevant shard locks, never before, and a shard lock is never acquired while the id mutex is held. This ordering removes the id-mutex-vs-shard-lock cycle that would otherwise deadlock. Reader concurrency on a compat tree is possible because a lookup takes the id mutex only briefly and read-style operations on a tree that do not need the id map run under a single shard lock with no global lock.
+So the id mutex is acquired only after the relevant shard locks, never before, and a shard lock is never acquired while the id mutex is held. This ordering removes the id-mutex-vs-shard-lock cycle that would otherwise deadlock. Operations that need every shard (eviction, saving, snapshots) take the shard locks in ascending order.
 
 Callbacks are never invoked under any internal lock. Subscribers to events run on a dedicated dispatch thread after the relevant lock has been released (see below), so a subscriber may re-enter the store without deadlocking.
 
@@ -185,39 +187,44 @@ After the payload comes the checksum: a 32-byte SHA-256 digest of everything bef
 - Rejects a blob whose first four bytes are not `PFSX` ("bad magic") as corruption.
 - Splits off the trailing 32-byte digest, recomputes SHA-256 over the remaining body, and rejects a mismatch as corruption - corruption is never partially applied.
 - Parses the payload format and rejects an unsupported version.
+- Rejects bytes after the last tree, text over 1 MiB and reference types it does not know. The same bounds apply when a prefix is added, so a store never writes a file it cannot read.
 
 All integer fields are little-endian, and all reads are bounds-checked through the `BinaryReader`: truncated or out-of-range reads return a corruption/invalid-argument error rather than crashing.
 
 ## Atomic persistence protocol
 
-Saving is atomic. `WriteFileAtomic` writes the serialized blob to a sibling temporary file (`<path>.tmp`), flushes it to stable storage, and then renames it over the target path with replace semantics. On Windows it uses `CreateFileW` + `WriteFile` + `FlushFileBuffers` + `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`. On non-Windows builds it uses a std `ofstream`, `flush()`, and `std::filesystem::rename`. The rename is the commit point: either the old state remains, or the new state is present; there is no window in which the target path holds a partial file. A crash before the rename leaves the old state intact.
+Saving is atomic. `WriteFileAtomic` writes the serialized blob to a sibling temporary file with a name of its own (process id and a counter, so two savers never share one), flushes it to stable storage, and then renames it over the target path with replace semantics. On Windows it uses `CreateFileW` + `WriteFile` + `FlushFileBuffers` + `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, and tries the rename again for about two seconds while another program has the target open. On other systems it uses `write`, `fsync` of the file, `rename`, and `fsync` of the directory. A save that fails removes its temporary file. The rename is the commit point: either the old state remains, or the new state is present; there is no window in which the target path holds a partial file. A crash before the rename leaves the old state intact.
 
-Loading reads the whole file and deserializes it, replacing the current index state. Because the blob is checksummed and bounds-checked, a truncated, corrupted, or version-mismatched file is rejected as `kCorruption` / `kSerializationError` rather than partially applied. On recovery the store issues a new boot identity; any authority minted before the recovery (for example, a stale node handle under the old boot id) is stale and fails thereafter.
+Loading reads the whole file and deserializes it, replacing the current index state. Because the blob is checksummed and bounds-checked, a truncated, corrupted, or version-mismatched file is rejected as `kCorruption` / `kSerializationError` rather than partially applied, and the store keeps the state it had.
+
+A coordinator with a `persistence_path` loads the file at its first start. A missing file is an empty directory; a file that cannot be used makes the start fail and is left as it is. Changes are saved by a background thread at most `save_interval_ms` after they were made, and by `Stop`.
 
 ## Fencing and epoch model
 
-Mutating authority is fenced at four levels so that crash and partition recovery never lets stale state be mistaken for current:
+The directory accepts a request only from a node it knows:
 
-- **Coordinator epoch.** The directory coordinator advances a monotonic epoch on each change of authority. Operations are valid only for the current epoch; an operation that carries an older epoch is rejected.
-- **Node boot id.** Each node gets a fresh boot id when it (re)starts. A node that starts a new boot identity invalidates any authority it held under a prior boot id. This makes recovery safe: a resurrected node cannot keep mutating as though nothing happened.
-- **PrefixId generation.** Each prefix record and each segment carries a generation. Retired or invalidated records are distinguished from current ones by generation (bumped on invalidation), never silently overwritten.
-- **Mutation generation.** A stale mutation generation is rejected, so a replayed or delayed mutation cannot be applied to a structure that has since changed.
+- **Boot id.** A node registers with a boot id, by default 128 random bits chosen when the `PrefixNode` is made, and a name. Every request carries the boot id. One that is not registered is answered with `kStaleAuthority`.
+- **One boot id per name.** When a node registers under a name that another boot id holds, the new one takes over (`kOwnershipTransfer`). The old boot id is refused from then on, also when it tries to register again. The coordinator remembers the last 65536 replaced boot ids.
+- **Connection.** A registration ends when the connection that made it closes (`kRemoteNodeLeave`), so a node that is gone holds no authority.
+- **Coordinator epoch.** Each start of the coordinator has a larger epoch number, taken from the clock, and begins without registrations. The reply to a registration tells the epoch. A `PrefixNode` registers again by itself when its connection was lost, except after it was replaced.
 
-The net effect is that stale authority cannot mutate. Fencing is what allows the distributed directory and the persistence recovery path to be safe under failures without stopping the world.
+References are fenced by generation. Attaching or retiring with an older generation than the attached one is answered with `kStaleGeneration`. Prefix records and segments carry a generation too: it grows when a record is invalidated, or added again, so a record copied earlier can be told from the current one.
+
+A request that gets no answer has an unknown outcome. Publish, attach, retire and invalidate can be repeated: the second time finds the change already made.
 
 ## Bounded capacity and eviction
 
 Every runtime is bounded by an explicit, configurable `CapacityPolicy`: max prefixes, max segments, max token-index footprint, max state references, max total index nodes, max serialized object size, max network frame, max subscriptions, and max event backlog. Exceeding a bound is a recoverable `Result` error, never a silent unbounded allocation or a coercion of invalid input.
 
-Eviction is deterministic for a given state and configuration. The index keeps a logical access clock (`access_clock_`) that advances on each access, and per-prefix statistics record lookup counts, exact/partial hit counts, reused tokens, branch fanout, descendant count, attached-state counts, and the last access time. The eviction score is a weighted composite of recency (from the logical access clock), frequency (from hit counts), and structural value (how many live descendants share this node). A pure recency-based policy can also be selected, as can a frequency-only or structural-value-only policy.
+Eviction is deterministic for a given state and configuration. The index keeps a logical access clock (`access_clock_`) that advances on each access, and per-prefix statistics record lookup counts, exact/partial hit counts, reused tokens, branch fanout, descendant count, attached-state counts, and the last access time. The composite score is `recency_weight * recency + frequency_weight * frequency + structural_weight * descendants`. Recency and frequency are the last access and the hit count scaled to 0..1 over the prefixes that can be evicted, so both weights count alike however long the store has been running. The lowest score goes first, and the older access decides between equal ones. A pure recency-based policy can also be selected, as can a frequency-only or structural-value-only policy.
 
-Crucially, the access clock is a logical, monotonically increasing counter rather than a wall-clock timestamp. This makes the recency component reproducible given the same operation sequence, so the eviction order is deterministic and replayable - essential for cross-node agreement and deterministic persistence. When protection is enabled, ancestors of live descendants are never evicted ahead of their dependents, so evicting a prefix never orphans a lineage that still references it. Optional auto-eviction lets an insert evict enough entries to stay within capacity instead of failing.
+Crucially, the access clock is a logical, monotonically increasing counter rather than a wall-clock timestamp. This makes the recency component reproducible given the same operation sequence, so the eviction order is deterministic and replayable - essential for cross-node agreement and deterministic persistence. When protection is enabled, ancestors of live descendants are never evicted ahead of their dependents; without it an evicted prefix takes its descendants with it. Optional auto-eviction lets an insert evict enough entries to stay within the capacity and within `EvictionConfig::max_prefixes` instead of failing. It first checks that the insert can fit at all, and never evicts the prefix that is being added to.
 
 ## Event hub
 
-The store exposes structured events through a bounded event hub. Subscribers register a callback plus an optional filter of `EventType`. The hub keeps a bounded queue (dropping the oldest event when the backlog cap is reached) and a monotonic per-event sequence number and timestamp.
+The store exposes structured events through a bounded event hub. Subscribers register a callback plus an optional filter of `EventType`. The hub keeps a bounded queue (dropping the oldest event when the backlog cap is reached) and a monotonic per-event sequence number and the time of the event (nanoseconds since 1970). `RuntimeStatistics::total_events_dropped` counts the events that were lost.
 
-Event delivery does not happen on the calling thread under a lock. A dedicated dispatch thread pulls batches of events from the queue, snapshots the current subscriptions, and invokes each matching callback outside any internal lock. The callback therefore cannot deadlock even if it re-enters the store. A callback failure is caught and swallowed so that one broken subscriber cannot corrupt the runtime.
+Event delivery does not happen on the calling thread under a lock. A dedicated dispatch thread takes the events from the queue one at a time and in order, and invokes each matching callback outside any internal lock. The callback therefore cannot deadlock even if it re-enters the store or destroys it. A subscriber gets the events that follow its subscription. `Unsubscribe` returns when the callback is not running any more, and `DrainEvents` when every earlier event was delivered. A callback failure is caught and swallowed so that one broken subscriber cannot corrupt the runtime.
 
 The event types observed are: `kPrefixAdded`, `kPrefixMatched`, `kExactHit`, `kLongestPrefixHit`, `kMiss`, `kBranchCreated`, `kSegmentCreated`, `kStateReferenceAttached`, `kStateReferenceRetired`, `kInvalidation`, `kEviction`, `kRecovery`, `kOwnershipTransfer`, `kStaleAuthorityRejection`, `kPersistenceFailure`, `kCorruptionRejection`, `kRemoteNodeJoin`, and `kRemoteNodeLeave`.
 

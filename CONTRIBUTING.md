@@ -13,7 +13,7 @@ git config user.email "you@example.com"
 
 ## Prerequisites
 
-- C++20 compiler (MSVC on Windows 11 x64 is the validated toolchain for releases).
+- C++20 compiler (MSVC, GCC and Clang on Windows 11 x64 are the validated toolchains for releases).
 - CMake 3.20 or newer.
 - Git.
 - No ML or GPU toolchain is required. There is no third-party runtime dependency.
@@ -45,13 +45,16 @@ The build produces the `prefix_fabric` static library and, when `PREFIX_FABRIC_B
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The test suite is registered as five CTest cases:
+The test suite is registered as these CTest cases:
 
 - `core` - `tests/test_core.cpp`
 - `prop` - `tests/test_prop.cpp`
 - `concurrency` - `tests/test_concurrency.cpp`
 - `pers` - `tests/test_persist.cpp`
+- `resilience` - `tests/test_resilience.cpp`: bounds, eviction, events and files
+- `api` - `tests/test_api.cpp`: segmentation boundaries, insert reports, directory calls
 - `distributed` - `tests/test_distributed.cpp`
+- `cli` - `tests/test_cli.cpp` (Windows)
 
 Run a single test directly after building, for example:
 
@@ -59,7 +62,11 @@ Run a single test directly after building, for example:
 build\tests\Release\test_core.exe
 ```
 
-The tests also exercise the property (`prop`), concurrency, persistence (`pers`), and distributed suites; the last two cover the atomic persistence path and the fencing/directory surfaces.
+Without arguments a test program runs all of its cases; names on the command line select cases:
+
+```sh
+build\tests\Release\test_resilience.exe Index_DeepChain Save_ManyAtOnce
+```
 
 ## Run examples and benchmarks
 
@@ -72,7 +79,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" \
 cmake --build build --config Release
 ```
 
-`examples/CMakeLists.txt` builds three runnable examples (`example_basic`, `example_persistence`, `example_distributed`) that are also registered as CTest tests. `benchmarks/CMakeLists.txt` builds the `prefix-fabric-benchmark` binary, which measures exact/longest lookup, insertion, segmentation, state-reference attachment, serialization, and snapshot at scaling points 1..100000 prefixes. The CLI (`cli/main.cpp`) implements the `info`, `add`, `match`/`longest-match`, `get`, `list`, `ancestors`/`descendants`/`branches`/`segments`, `attach-state`, `retire-state`, `invalidate`, `stats`, `explain`, `snapshot`, `save`/`restore`, `coordinator`, `node`, `remote-publish`/`remote-match`, and `benchmark` subcommands.
+`examples/CMakeLists.txt` builds three runnable examples (`example_basic`, `example_persistence`, `example_distributed`) that are also registered as CTest tests. `benchmarks/CMakeLists.txt` builds the `prefix-fabric-benchmark` binary, which measures exact/longest lookup, insertion, segmentation, state-reference attachment, serialization, and snapshot at scaling points 1..100000 prefixes. The CLI (`cli/main.cpp`) implements the `info`, `add`, `match`/`longest-match`, `get`, `list`, `ancestors`/`descendants`/`branches`/`segments`, `attach-state`, `retire-state`, `invalidate`, `stats`, `explain`, `snapshot`, `save`/`restore`, `coordinator`, `node`, and `remote-publish`/`remote-match` subcommands; `prefix-fabric help` describes them.
 
 ## Coding conventions
 
@@ -91,7 +98,7 @@ cmake --build build --config Release
 ### Thread safety
 
 - Every public entry point must be safe to call concurrently.
-- Structural mutation is serialized per shard. Readers on a compat tree must run without a global lock.
+- Operations are serialized per shard. A lookup must not take a global lock.
 - Callbacks must never run while an internal lock is held; subscribers must be able to re-enter without deadlocking.
 - Lock ordering is a contract: never acquire a shard lock while holding the id-index lock. The id mutex is acquired only after the relevant shard locks, never before. See `docs/DESIGN.md` for the full ordering.
 
@@ -126,7 +133,7 @@ Use this checklist for a `1.0.x` release.
 
 1. **Version.** Confirm the version is consistent in `include/prefix_fabric/version.hpp` and the `project(...)` call in `CMakeLists.txt`, and that the package version file derives from the project version.
 2. **Warning-clean build.** Configure `Release` with `PREFIX_FABRIC_WARNINGS_AS_ERRORS=ON` (the default) and build with no warnings.
-3. **Full test pass.** Run `ctest --test-dir build -C Release --output-on-failure` and confirm all five cases (core, prop, concurrency, pers, distributed) pass.
+3. **Full test pass.** Run `ctest --test-dir build -C Release --output-on-failure` and confirm that every case passes.
 4. **Examples and benchmarks.** Build with examples and benchmarks enabled. If new targets were added, run them and confirm no regression.
 5. **Persistence round-trip.** Exercise `SaveToFile` / `LoadFromFile` and the corruption- and truncation-rejection paths.
 6. **Install and consume.** Run `cmake --install build --config Release --prefix <install-dir>`, then build a small downstream consumer that uses `find_package(prefix_fabric CONFIG REQUIRED)` and links `prefix_fabric::prefix_fabric`.
@@ -136,7 +143,7 @@ Use this checklist for a `1.0.x` release.
 10. **Tag and sign.** Tag the release (for example `v1.0.0`) and, if your workflow uses them, sign the tag.
 11. **Verify the release artifacts.** Confirm the install layout exposes `include/prefix_fabric`, the library, and `prefix_fabricConfig.cmake` under the CMake package directory.
 
-> **Platform note (this release):** Linux is supported through portable seams, but releases are validated on Windows 11 x64 only. Do not claim Linux validation unless you have actually built and tested on Linux in the release branch.
+> **Platform note (this release):** releases are validated on Windows 11 x64 only. Do not claim Linux validation unless you have actually built and tested on Linux in the release branch.
 
 ## License
 

@@ -13,7 +13,7 @@ struct PrefixStatistics {
   std::uint64_t exact_hit_count = 0;
   std::uint64_t partial_hit_count = 0;
   std::uint64_t reused_tokens = 0;
-  std::uint64_t last_access_ns = 0;
+  std::uint64_t last_access_ns = 0;  // logical access clock: one tick per access, not a time
   std::uint64_t branch_fanout = 0;
   std::uint64_t descendant_count = 0;
   std::uint64_t attached_state_count = 0;
@@ -33,13 +33,14 @@ struct RuntimeStatistics {
   std::uint64_t total_partial_hits = 0;
   std::uint64_t total_reused_tokens = 0;
   std::uint64_t total_invalidations = 0;
-  std::uint64_t total_evictions = 0;
+  std::uint64_t total_evictions = 0;     // evicted or removed prefixes
   std::uint64_t total_reference_attachments = 0;
   std::uint64_t total_reference_retirements = 0;
   std::uint64_t total_stale_authority_rejections = 0;
   std::uint64_t total_persistence_failures = 0;
   std::uint64_t total_corruption_rejections = 0;
-  std::uint64_t total_cycles_rejected = 0;
+  std::uint64_t total_cycles_rejected = 0;  // always 0: the structure is a tree
+  std::uint64_t total_events_dropped = 0;   // events lost to max_event_backlog
 };
 
 }  // namespace prefix_fabric

@@ -15,6 +15,13 @@ using prefix_fabric::Result;
 using prefix_fabric::Error;
 using prefix_fabric::ErrorCode;
 
+// What the readers of saved indexes and of the wire protocol accept. The index
+// refuses to store anything beyond it, so what is stored can be read back.
+inline constexpr std::uint64_t kMaxText = 1u << 20;        // bytes in one string
+inline constexpr std::uint64_t kMaxExtra = 100000;         // extra axes of one key
+inline constexpr std::uint64_t kMaxRefs = 1000000;         // references of one prefix
+inline constexpr std::uint64_t kMaxSegments = 1000000;     // segments of one prefix
+
 // A growable binary writer (little-endian).
 class BinaryWriter {
  public:

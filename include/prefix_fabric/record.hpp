@@ -26,7 +26,7 @@ struct PrefixRecord {
   std::uint64_t token_count = 0;
   TokenSequence tokens;       // canonical logical content
   ContentHash content_hash{};
-  std::optional<PrefixId> parent;  // structural parent (root has none)
+  std::optional<PrefixId> parent;  // structural parent; none for a top-level prefix
   std::uint32_t branch_depth = 0;
   std::vector<PrefixSegment> segments;    // segmentation
   std::vector<StateReference> state_refs; // external attached state

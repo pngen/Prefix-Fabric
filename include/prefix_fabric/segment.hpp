@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "prefix_fabric/id.hpp"
 #include "prefix_fabric/hash.hpp"
@@ -35,14 +36,17 @@ struct PrefixSegment {
 enum class SegmentationPolicy : int {
   kSingle = 0,        // one segment covering the whole prefix
   kFixed = 1,         // fixed-size token blocks
-  kCaller = 2,        // explicit caller-provided boundaries
-  kAdaptive = 3,      // common-prefix-aware
+  kCaller = 2,        // caller-provided boundaries
+  kAdaptive = 3,      // blocks of a target size; prefixes with a common start are cut alike
 };
 
 struct SegmentationConfig {
   SegmentationPolicy policy = SegmentationPolicy::kSingle;
   std::uint64_t fixed_size = 0;      // for kFixed
-  std::uint64_t target_size = 0;     // for kAdaptive
+  std::uint64_t target_size = 0;     // for kAdaptive; 0 => 256
+  // For kCaller: token offsets, ascending, at which a new segment starts. Offsets
+  // at or past the end of a prefix do not apply to it.
+  std::vector<std::uint64_t> boundaries;
 };
 
 }  // namespace prefix_fabric

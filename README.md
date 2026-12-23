@@ -68,11 +68,11 @@ The index is a sharded collection of compressed radix tries over token sequences
 
 ### Segmentation
 
-A logical prefix may be represented as one or more canonical segments. Segmentation of the same logical prefix with the same policy is deterministic. Supported policies are `kSingle` (one segment covering the whole prefix), `kFixed` (fixed-size token blocks), `kCaller` (explicit caller-provided boundaries), and `kAdaptive` (common-prefix-aware). Each segment may carry an optional external StateReference.
+A logical prefix may be represented as one or more canonical segments. Segmentation of the same logical prefix with the same policy is deterministic. Supported policies are `kSingle` (one segment covering the whole prefix), `kFixed` (fixed-size token blocks), `kCaller` (the token offsets in `SegmentationConfig::boundaries`), and `kAdaptive` (blocks of `target_size` tokens; prefixes with a common start are cut alike). Each segment may carry an optional external StateReference.
 
 ### Branching lineage
 
-Prefixes form a lineage graph of ancestors, descendants, and branches. `Path`, `Ancestors`, `Descendants`, `Children`, `BranchPoints`, and `CommonAncestors` expose the graph. Composition (`Compose`) and `Fork` derive new records from existing ones. The lineage is a DAG: it does not impose a single-parent requirement across the graph, and cycle-causing operations are rejected (`kCycleDetected`) rather than silently recursing. Garbage-collected or retired records are distinguished from current ones by generation, never silently overwritten.
+Prefixes form a lineage of ancestors, descendants, and branches. `Path`, `Ancestors`, `Descendants`, `Children`, `BranchPoints`, and `CommonAncestors` expose it. Composition (`Compose`) and `Fork` derive new records from existing ones. Within one compatibility identity the lineage is a tree: the parent of a prefix is the longest stored prefix it starts with, so there are no cycles. An invalidated record is distinguished from a current one by its active flag and its generation.
 
 ### External StateReferences
 
@@ -80,15 +80,17 @@ A `StateReference` is an opaque, backend-neutral reference to reusable state own
 
 ### Distributed directory
 
-The directory is a coordinator with a set of nodes over framed TCP, supporting remote publish, lookup, invalidate, and attach. Every operation is fenced by a coordinator epoch and a per-node boot id. A node that starts a new boot identity invalidates prior authority from the same node, and any operation carrying a stale authority is rejected. Remote operations are bounded by the configured frame limit and then the configured capacity limits.
+The directory is a coordinator with a set of nodes over framed TCP, supporting remote publish, lookup, get, list, invalidate, attach, retire, and statistics. Every operation carries the boot id of its node and is served only while that boot id is registered. A registration ends with its connection. A node that registers under the same name with a new boot id replaces the earlier one, which is then rejected and cannot register again. Every start of the coordinator is a new epoch without registrations; a `PrefixNode` whose connection was lost registers again by itself. Requests are bounded by the configured frame limit and capacity limits, and requests of a client by its timeout.
+
+The coordinator listens on `bind_host`, which is the loopback address unless configured otherwise. The protocol has no authentication or encryption: use an address other nodes can reach only in a network where every machine is trusted. With `persistence_path` the coordinator loads its directory when it starts and saves it while it runs and when it stops.
 
 ### Persistence
 
-A store can be saved and reloaded atomically. Save writes to a temporary file, flushes it, and renames it into place; the serialized payload is checksummed (SHA-256), and corruption is rejected on load rather than partially applied. On recovery the store issues a new boot identity, so any authority that was minted before the recovery is stale and fails thereafter.
+A store can be saved and reloaded atomically. Save writes to a temporary file of its own, flushes it, and renames it into place; the serialized payload is checksummed (SHA-256), and corruption is rejected on load rather than partially applied. A file that does not exist is reported as `kNotFound`.
 
 ### Authority and fencing
 
-Mutating authority is fenced at four levels: the coordinator epoch, the node boot id, the `PrefixId` generation, and the mutation generation. A stale authority cannot mutate. This makes partition and crash recovery safe: a node that has been fenced out, or a directory that has recovered, cannot issue mutations that would be misidentified as current.
+Two things are fenced. A node changes the directory only with a boot id that is registered in the current epoch of the coordinator; a node that was replaced, or that registered before the coordinator was restarted, gets `kStaleAuthority`. A state reference is attached or retired only when no newer generation of the same object is attached; otherwise the answer is `kStaleGeneration`.
 
 ### Invalidation
 
@@ -96,11 +98,11 @@ Invalidation is explicit, deterministic, and inspectable. A single prefix, an en
 
 ### Bounded capacity
 
-Every runtime is bounded by an explicit, configurable `CapacityPolicy` (max prefixes, segments, token-index footprint, state references, total index nodes, serialized object size, network frame, subscriptions, and event backlog). Exceeding a bound is a recoverable error, never a silent unbounded allocation. Eviction is deterministic for a given state and configuration, and, when enabled, ancestors of live descendants are protected so that evicting a prefix never orphans the lineage that still depends on it.
+Every runtime is bounded by an explicit, configurable `CapacityPolicy` (max prefixes, segments, token-index footprint, state references, total index nodes, serialized object size, network frame, subscriptions, and event backlog). Exceeding a bound is a recoverable error, never a silent unbounded allocation. Eviction is deterministic for a given state and configuration. By default only prefixes without descendants are evicted; with `protect_ancestors_of_live_descendants` off any prefix can be, together with its descendants. With `auto_evict` an insert makes room for itself and keeps the store within `EvictionConfig::max_prefixes`; an insert that could never fit evicts nothing.
 
 ### Thread safety
 
-The index is genuinely thread-safe. Each shard has its own lock so that structural mutation is serialized per shard while readers on a compat tree run concurrently without taking a global lock. Callbacks never run while an internal lock is held, so reentrant subscribers cannot deadlock.
+The index is genuinely thread-safe. Each shard has its own lock: operations on one compatibility identity take turns, operations on identities of different shards run at the same time, and a lookup takes no global lock. Callbacks never run while an internal lock is held, so reentrant subscribers cannot deadlock.
 
 ### Determinism
 
@@ -119,8 +121,12 @@ Reuse decisions are inspectable. Reuse plans carry the matched prefix, the unmat
 A tiny example showing add, longest-prefix match, and a reuse plan:
 
 ```cpp
-namespace prefix_fabric {
-  // A store in the default (empty) namespace and default options.
+#include "prefix_fabric/store.hpp"
+
+using namespace prefix_fabric;
+
+int main() {
+  // A store in the namespace "default" with default options.
   PrefixStore store(PrefixStore::Options{});
 
   // Declare the compatibility context in which a prefix means the same thing.
@@ -156,7 +162,7 @@ Prefix Fabric owns metadata and structure only. The referenced payload (KV block
 - requires and integrates none of KV Fabric, Tensor Cache, Context Fabric, vLLM, SGLang, TensorRT-LLM, llama.cpp, PyTorch, CUDA, or ROCm; those are represented only through opaque `StateReference` seams;
 - does not depend on any ML or GPU library.
 
-Linux is supported through portable seams in the public API, but this release is validated on Windows 11 x64 only. Builds on other platforms are not validated in this release.
+The code is portable C++20 with POSIX sockets outside Windows. This release is validated on Windows 11 x64 only: MSVC, and GCC and Clang from MinGW-w64.
 
 ## Build and install
 
@@ -182,7 +188,7 @@ CMake options that gate optional targets are `PREFIX_FABRIC_BUILD_TESTS`, `PREFI
 
 - C++20.
 - CMake 3.20 or newer.
-- MSVC (Windows 11 x64 is the validated platform for this release).
+- MSVC, GCC or Clang (Windows 11 x64 is the validated platform for this release).
 - No ML or GPU dependency.
 - No third-party runtime dependency (SHA-256 and the binary serialization are self-contained).
 

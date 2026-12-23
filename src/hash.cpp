@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs. Licensed under Apache-2.0.
 #include "prefix_fabric/hash.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 

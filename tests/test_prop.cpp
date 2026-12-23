@@ -154,4 +154,5 @@ PF_TEST(Property_CountersMatchARecount) {
   std::remove(path.c_str());
 }
 
-int main() { return pftest::RunAll(); }
+int main(int argc, char** argv) { return pftest::RunAll(argc, argv); }
+

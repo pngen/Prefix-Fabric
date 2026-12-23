@@ -474,4 +474,4 @@ PF_TEST(Lineage_AnswersDoNotDependOnHistory) {
   CHECK(store.Get(x.value().id).is_err());
 }
 
-int main() { return pftest::RunAll(); }
+int main(int argc, char** argv) { return pftest::RunAll(argc, argv); }

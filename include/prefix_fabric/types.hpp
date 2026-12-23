@@ -45,10 +45,13 @@ inline std::uint64_t TokenFootprint(const TokenSequence& t) {
   return static_cast<std::uint64_t>(t.size()) * 4u;
 }
 
-// Validate that a token count is representable and non-overflowing at the
-// request boundary. Returns an error rather than coercing invalid input.
+// The longest prefix that can be stored, saved and sent.
+inline constexpr std::uint64_t kMaxPrefixTokens = 1ull << 24;
+
+// Validate a token count at the request boundary. Returns an error rather than
+// coercing invalid input.
 inline Result<void> ValidateTokenCount(std::uint64_t count) {
-  if (count > (1ull << 31)) {
+  if (count > kMaxPrefixTokens) {
     return Result<void>::Err(Error{ErrorCode::kInvalidArgument,
                                    "token count exceeds supported bound"});
   }

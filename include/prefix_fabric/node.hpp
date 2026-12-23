@@ -18,7 +18,12 @@ namespace prefix_fabric {
 
 // A node runs a LOCAL prefix store and participates in the distributed
 // directory via a remote client to the coordinator. It can publish local
-// prefixes and discover reusable prefixes across other nodes.
+// prefixes and discover reusable prefixes across other nodes. It can be used from
+// several threads.
+//
+// A started node whose connection was lost (the coordinator was restarted) connects
+// and registers again with the next operation. It does not do so after the
+// coordinator refused its boot id: another node has taken its name.
 class PrefixNode {
  public:
   struct Options {
@@ -26,7 +31,10 @@ class PrefixNode {
     CompatibilityKey default_compat;
     std::string coordinator_host = "127.0.0.1";
     std::uint16_t coordinator_port = 0;
-    std::string node_name = "node";
+    // One node per name: registering with a new boot id ends the authority of the
+    // old one. Empty => the boot id.
+    std::string node_name;
+    int timeout_ms = 5000;
     SegmentationConfig segmentation;
     CapacityPolicy capacity = CapacityPolicy::Defaults();
     EvictionConfig eviction;
@@ -54,6 +62,7 @@ class PrefixNode {
   Result<PrefixMatch> RemoteExactMatch(const TokenSequence& request, const CompatibilityKey& compat);
   Result<void> RemoteInvalidate(const PrefixId& id, bool subtree);
   Result<std::vector<StateReference>> RemoteAttach(const PrefixId& id, const StateReference& ref);
+  Result<void> RemoteRetire(const PrefixId& id, const StateReference& ref);
   Result<void> Heartbeat();
   Result<PrefixRecord> RemoteGet(const PrefixId& id);
 

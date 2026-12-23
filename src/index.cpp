@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,18 +18,20 @@
 #include <utility>
 #include <vector>
 
-#include "binary.hpp"
+#include "codec.hpp"
 
 namespace prefix_fabric {
 
 using pf_internal::BinaryReader;
 using pf_internal::BinaryWriter;
+using pf_internal::RCompat;
+using pf_internal::RRef;
+using pf_internal::RSeg;
+using pf_internal::WCompat;
+using pf_internal::WRef;
+using pf_internal::WSeg;
 
 namespace {
-
-bool EdgeStartsWith(const TokenSequence& e, TokenId t) {
-  return !e.empty() && e.front() == t;
-}
 
 std::size_t CommonPrefix(const TokenSequence& a, std::size_t a_off,
                          const TokenSequence& b, std::size_t b_off) {
@@ -53,113 +55,33 @@ std::string TokensText(const TokenSequence& t) {
   return os.str();
 }
 
-void WCompat(BinaryWriter& w, const CompatibilityKey& c) {
-  w.Bytes(c.model);
-  w.Bytes(c.tokenizer);
-  w.Bytes(c.tokenization_version);
-  w.Bytes(c.vocabulary);
-  w.Bytes(c.special_token_policy);
-  w.Bytes(c.prompt_template);
-  w.Bytes(c.position_encoding);
-  w.Bytes(c.kv_layout);
-  w.Bytes(c.runtime_format);
-  w.U64(static_cast<std::uint64_t>(c.extra.size()));
-  for (const auto& kv : c.extra) { w.Bytes(kv.first); w.Bytes(kv.second); }
+// What can be written but not read back is refused before it is stored.
+bool TextFits(const CompatibilityKey& c) {
+  for (const std::string* s : {&c.model, &c.tokenizer, &c.tokenization_version, &c.vocabulary,
+                               &c.special_token_policy, &c.prompt_template, &c.position_encoding,
+                               &c.kv_layout, &c.runtime_format})
+    if (s->size() > pf_internal::kMaxText) return false;
+  if (c.extra.size() > pf_internal::kMaxExtra) return false;
+  for (const auto& kv : c.extra)
+    if (kv.first.size() > pf_internal::kMaxText || kv.second.size() > pf_internal::kMaxText) return false;
+  return true;
 }
 
-Result<CompatibilityKey> RCompat(BinaryReader& r) {
-  CompatibilityKey c;
-  auto m = r.Str(1u << 20); if (!m) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat model"});
-  c.model = *m;
-  auto tk = r.Str(1u << 20); if (!tk) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat tokenizer"});
-  c.tokenizer = *tk;
-  auto tv = r.Str(1u << 20); if (!tv) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat tokenization_version"});
-  c.tokenization_version = *tv;
-  auto vb = r.Str(1u << 20); if (!vb) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat vocab"});
-  c.vocabulary = *vb;
-  auto sp = r.Str(1u << 20); if (!sp) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat special"});
-  c.special_token_policy = *sp;
-  auto pt = r.Str(1u << 20); if (!pt) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat prompt"});
-  c.prompt_template = *pt;
-  auto pe = r.Str(1u << 20); if (!pe) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat posenc"});
-  c.position_encoding = *pe;
-  auto kv = r.Str(1u << 20); if (!kv) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat kv"});
-  c.kv_layout = *kv;
-  auto rf = r.Str(1u << 20); if (!rf) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat rft"});
-  c.runtime_format = *rf;
-  auto extra_n = r.U64(); if (!extra_n) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat extra count"});
-  if (*extra_n > 100000) return Result<CompatibilityKey>::Err(Error{ErrorCode::kInvalidArgument, "compat extra too large"});
-  for (std::uint64_t i = 0; i < *extra_n; ++i) {
-    auto k = r.Str(1u << 20); if (!k) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat extra key"});
-    auto v = r.Str(1u << 20); if (!v) return Result<CompatibilityKey>::Err(Error{ErrorCode::kCorruption, "compat extra val"});
-    c.extra.emplace_back(*k, *v);
-  }
-  return Result<CompatibilityKey>::Ok(std::move(c));
+Result<void> CheckRef(const StateReference& r) {
+  if (!r.IsWellFormed())
+    return Result<void>::Err(Error{ErrorCode::kInvalidArgument, "malformed state reference"});
+  if (static_cast<std::uint32_t>(r.type) > static_cast<std::uint32_t>(StateReference::Type::kApplication))
+    return Result<void>::Err(Error{ErrorCode::kInvalidArgument, "unknown state reference type"});
+  if (r.ns.size() > pf_internal::kMaxText || r.object_id.size() > pf_internal::kMaxText ||
+      r.location_hint.size() > pf_internal::kMaxText || r.integrity_token.size() > pf_internal::kMaxText ||
+      !TextFits(r.compatibility))
+    return Result<void>::Err(Error{ErrorCode::kInvalidArgument, "state reference text is too long"});
+  return Result<void>::Ok();
 }
 
-void WRef(BinaryWriter& w, const StateReference& ref) {
-  w.Bytes(ref.ns);
-  w.Bytes(ref.object_id);
-  w.U64(ref.generation);
-  w.U32(static_cast<std::uint32_t>(ref.type));
-  WCompat(w, ref.compatibility);
-  w.Bytes(ref.location_hint);
-  w.U8(ref.freshness_ts ? 1 : 0);
-  if (ref.freshness_ts) w.U64(*ref.freshness_ts);
-  w.Bytes(ref.integrity_token);
-}
-
-Result<StateReference> RRef(BinaryReader& r) {
-  StateReference ref;
-  auto ns = r.Str(1u << 20); if (!ns) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref ns"});
-  ref.ns = *ns;
-  auto oid = r.Str(1u << 20); if (!oid) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref oid"});
-  ref.object_id = *oid;
-  auto gen = r.U64(); if (!gen) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref gen"});
-  ref.generation = *gen;
-  auto ty = r.U32(); if (!ty) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref type"});
-  ref.type = static_cast<StateReference::Type>(*ty);
-  auto cp = RCompat(r); if (!cp) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref compat"});
-  ref.compatibility = *cp;
-  auto lh = r.Str(1u << 20); if (!lh) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref loc"});
-  ref.location_hint = *lh;
-  auto has_fresh = r.U8(); if (!has_fresh) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref fresh"});
-  if (*has_fresh) { auto f = r.U64(); if (!f) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref fresh val"}); ref.freshness_ts = *f; }
-  auto itk = r.Str(1u << 20); if (!itk) return Result<StateReference>::Err(Error{ErrorCode::kCorruption, "ref itok"});
-  ref.integrity_token = *itk;
-  return Result<StateReference>::Ok(std::move(ref));
-}
-
-void WSeg(BinaryWriter& w, const PrefixSegment& s) {
-  w.U64(s.id.high());
-  w.U64(s.id.low());
-  w.U64(s.token_offset);
-  w.U64(s.token_count);
-  w.RawBytes(s.content_hash.data(), s.content_hash.size());
-  w.U8(s.state_ref ? 1 : 0);
-  if (s.state_ref) WRef(w, *s.state_ref);
-  w.U64(s.generation);
-  w.U8(s.active ? 1 : 0);
-}
-
-Result<PrefixSegment> RSeg(BinaryReader& r) {
-  PrefixSegment s;
-  auto hi = r.U64(); if (!hi) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg hi"});
-  auto lo = r.U64(); if (!lo) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg lo"});
-  s.id = PrefixId(*hi, *lo);
-  auto off = r.U64(); if (!off) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg off"});
-  s.token_offset = *off;
-  auto cnt = r.U64(); if (!cnt) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg count"});
-  s.token_count = *cnt;
-  auto h = r.ReadRaw(32); if (!h || h->size() != 32) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg hash"});
-  std::copy(h->begin(), h->end(), s.content_hash.begin());
-  auto has = r.U8(); if (!has) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg ref flag"});
-  if (*has) { auto rf = RRef(r); if (!rf) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg ref"}); s.state_ref = *rf; }
-  auto gen = r.U64(); if (!gen) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg gen"});
-  s.generation = *gen;
-  auto act = r.U8(); if (!act) return Result<PrefixSegment>::Err(Error{ErrorCode::kCorruption, "seg active"});
-  s.active = *act != 0;
-  return Result<PrefixSegment>::Ok(std::move(s));
+std::int64_t WallClockNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 }  // namespace
@@ -182,7 +104,27 @@ struct TreeNode {
   PrefixStatistics stats;
 
   bool IsLeaf() const { return children.empty(); }
+  // Children start with different tokens and are sorted by them.
+  TreeNode* ChildFor(TokenId t) const {
+    auto it = std::lower_bound(children.begin(), children.end(), t,
+        [](const std::unique_ptr<TreeNode>& c, TokenId tok) { return c->edge.front() < tok; });
+    return it != children.end() && (*it)->edge.front() == t ? it->get() : nullptr;
+  }
 };
+
+// Destroys a subtree without recursion: a chain of prefixes can be thousands of
+// nodes deep.
+void DestroySubtree(std::unique_ptr<TreeNode> top) {
+  std::vector<std::unique_ptr<TreeNode>> todo;
+  todo.push_back(std::move(top));
+  while (!todo.empty()) {
+    std::unique_ptr<TreeNode> n = std::move(todo.back());
+    todo.pop_back();
+    if (!n) continue;
+    for (auto& c : n->children) todo.push_back(std::move(c));
+    n->children.clear();
+  }
+}
 
 // One compressed radix trie for a fixed CompatibilityKey under a fixed namespace.
 struct Trie {
@@ -197,9 +139,8 @@ struct Trie {
   std::uint64_t tokens = 0;
   std::uint64_t footprint = 0;  // bytes
 
-  Trie(CompatibilityKey c, const Namespace& ns, const SegmentationConfig& seg)
+  Trie(CompatibilityKey c, const Namespace& ns)
       : compat(std::move(c)), key(compat.IdentityHex()) {
-    (void)seg;
     root = std::make_unique<TreeNode>();
     root->generation = 0;
     root->active = true;
@@ -210,6 +151,9 @@ struct Trie {
     by_id[root->id] = root.get();
     nodes = 1;
   }
+  ~Trie() { DestroySubtree(std::move(root)); }
+  Trie(const Trie&) = delete;
+  Trie& operator=(const Trie&) = delete;
 };
 
 inline constexpr std::size_t kNumShards = 16;
@@ -230,6 +174,7 @@ struct PrefixIndex::Impl {
   std::unordered_map<PrefixId, IdEntry> id_index_;
 
   std::atomic<std::uint64_t> access_clock_{0};
+  std::atomic<std::uint64_t> snapshots_{0};
   std::atomic<std::uint64_t> total_invalidations_{0};
   std::atomic<std::uint64_t> total_evictions_{0};
   std::atomic<std::uint64_t> g_prefixes_{0}, g_segments_{0}, g_refs_{0},
@@ -252,6 +197,18 @@ struct PrefixIndex::Impl {
     if (p.max_network_frame_bytes == 0) p.max_network_frame_bytes = d.max_network_frame_bytes;
     if (p.max_subscriptions == 0) p.max_subscriptions = d.max_subscriptions;
     if (p.max_event_backlog == 0) p.max_event_backlog = d.max_event_backlog;
+    // Segment starts inside a prefix, each once and in order.
+    auto& cuts = cfg.segmentation.boundaries;
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    if (!cuts.empty() && cuts.front() == 0) cuts.erase(cuts.begin());
+  }
+
+  // The prefixes this index may hold.
+  std::uint64_t PrefixLimit() const {
+    const std::uint64_t hard = cfg.capacity.max_prefixes;
+    if (!cfg.eviction.auto_evict || cfg.eviction.max_prefixes == 0) return hard;
+    return std::min(hard, cfg.eviction.max_prefixes);
   }
 
   // --- counters ---
@@ -287,7 +244,7 @@ struct PrefixIndex::Impl {
   // that is full, or nullptr when the room is held.
   const char* Reserve(const Counts& plan) {
     const CapacityPolicy& cap = cfg.capacity;
-    if (!TryAdd(g_prefixes_, plan.prefixes, cap.max_prefixes)) return "prefix capacity reached";
+    if (!TryAdd(g_prefixes_, plan.prefixes, PrefixLimit())) return "prefix capacity reached";
     if (!TryAdd(g_nodes_, plan.nodes, cap.max_nodes_total)) {
       g_prefixes_ -= plan.prefixes;
       return "node capacity reached";
@@ -315,6 +272,42 @@ struct PrefixIndex::Impl {
   Shard& ShardAt(std::size_t i) { return shards_[i]; }
   const Shard& ShardAt(std::size_t i) const { return shards_[i]; }
 
+  void Release(const Counts& held) {
+    g_prefixes_ -= held.prefixes; g_nodes_ -= held.nodes; g_segments_ -= held.segments;
+    g_refs_ -= held.refs; g_tokens_ -= held.tokens; g_footprint_ -= held.footprint;
+  }
+  // The bound that an index holding nothing but `need` would pass, or nullptr.
+  const char* NeverFits(const Counts& need) const {
+    const CapacityPolicy& cap = cfg.capacity;
+    if (need.prefixes > PrefixLimit()) return "prefix capacity reached";
+    if (need.nodes > cap.max_nodes_total) return "node capacity reached";
+    if (need.segments > cap.max_segments) return "segment capacity reached";
+    if (need.refs > cap.max_state_references) return "reference capacity reached";
+    if (need.tokens > cap.max_token_index_footprint / 4u) return "token capacity reached";
+    return nullptr;
+  }
+  // Evicts, one prefix at a time, until `need` more fits under every bound. `keep`
+  // is left alone. Returns the bound that stays full, or nullptr. No locks held.
+  const char* MakeRoom(const Counts& need, const PrefixId& keep, std::vector<PrefixId>& evicted) {
+    for (;;) {
+      const CapacityPolicy& cap = cfg.capacity;
+      auto over = [](std::uint64_t have, std::uint64_t add, std::uint64_t limit) -> std::uint64_t {
+        return have + add > limit ? have + add - limit : 0;
+      };
+      const std::uint64_t prefixes = std::max(over(g_prefixes_.load(), need.prefixes, PrefixLimit()),
+                                              over(g_nodes_.load(), need.nodes, cap.max_nodes_total));
+      const std::uint64_t refs = over(g_refs_.load(), need.refs, cap.max_state_references);
+      const bool other = over(g_segments_.load(), need.segments, cap.max_segments) ||
+                         over(g_tokens_.load(), need.tokens, cap.max_token_index_footprint / 4u);
+      if (!prefixes && !refs && !other) return nullptr;
+      const std::uint64_t count = prefixes ? prefixes : 1;
+      auto gone = EvictPrefixes(static_cast<std::size_t>(count), &keep, !prefixes && !other);
+      if (gone.empty())
+        return prefixes ? "prefix capacity reached" : refs ? "reference capacity reached" : "segment or token capacity reached";
+      evicted.insert(evicted.end(), gone.begin(), gone.end());
+    }
+  }
+
   Trie* FindTree(Shard& s, const std::string& key) {
     auto it = s.by_key.find(key);
     return it != s.by_key.end() ? it->second : nullptr;
@@ -322,7 +315,7 @@ struct PrefixIndex::Impl {
   Trie* GetOrCreateTree(Shard& s, const CompatibilityKey& compat) {
     std::string key = compat.IdentityHex();
     if (auto* t = FindTree(s, key)) return t;
-    auto t = std::make_unique<Trie>(compat, cfg.ns, cfg.segmentation);
+    auto t = std::make_unique<Trie>(compat, cfg.ns);
     Trie* raw = t.get();
     s.trees.push_back(std::move(t));
     s.by_key[key] = raw;
@@ -363,22 +356,9 @@ struct PrefixIndex::Impl {
       segs.push_back(std::move(s));
       return segs;
     }
-    if (cfg.segmentation.policy == SegmentationPolicy::kSingle) {
-      PrefixSegment s;
-      s.token_offset = 0; s.token_count = full.size(); s.generation = 1; s.active = true;
-      s.content_hash = ComputeSegmentContentHash(cfg.ns, compat, full, 0, full.size());
-      s.id = PrefixId::FromContentHash(s.content_hash);
-      segs.push_back(std::move(s));
-      return segs;
-    }
-    std::uint64_t sz = 1;
-    if (cfg.segmentation.policy == SegmentationPolicy::kFixed)
-      sz = cfg.segmentation.fixed_size == 0 ? 1 : cfg.segmentation.fixed_size;
-    else if (cfg.segmentation.policy == SegmentationPolicy::kAdaptive)
-      sz = cfg.segmentation.target_size == 0 ? 256 : cfg.segmentation.target_size;
     std::uint64_t off = 0;
     while (off < full.size()) {
-      std::uint64_t len = std::min<std::uint64_t>(sz, full.size() - off);
+      const std::uint64_t len = NextCut(off, full.size()) - off;
       PrefixSegment s;
       s.token_offset = off; s.token_count = len; s.generation = 1; s.active = true;
       s.content_hash = ComputeSegmentContentHash(cfg.ns, compat, full, off, len);
@@ -387,6 +367,24 @@ struct PrefixIndex::Impl {
       segs.push_back(std::move(s));
     }
     return segs;
+  }
+
+  // The size of a block for the policies that cut into blocks, else 0.
+  std::uint64_t BlockSize() const {
+    const SegmentationConfig& c = cfg.segmentation;
+    if (c.policy == SegmentationPolicy::kFixed) return c.fixed_size == 0 ? 1 : c.fixed_size;
+    if (c.policy == SegmentationPolicy::kAdaptive) return c.target_size == 0 ? 256 : c.target_size;
+    return 0;
+  }
+  // Where the segment that starts at `off` ends, in a prefix of n tokens.
+  std::uint64_t NextCut(std::uint64_t off, std::uint64_t n) const {
+    if (const std::uint64_t sz = BlockSize()) return n - off > sz ? off + sz : n;
+    if (cfg.segmentation.policy == SegmentationPolicy::kCaller) {
+      const auto& cuts = cfg.segmentation.boundaries;
+      auto it = std::upper_bound(cuts.begin(), cuts.end(), off);
+      if (it != cuts.end() && *it < n) return *it;
+    }
+    return n;
   }
 
   void InsertChildSorted(TreeNode* parent, std::unique_ptr<TreeNode> c) {
@@ -400,13 +398,13 @@ struct PrefixIndex::Impl {
 
   // The number of segments ComputeSegmentsFor produces for a prefix of n tokens.
   std::uint64_t SegmentCountFor(std::uint64_t n) const {
-    if (n == 0 || cfg.segmentation.policy == SegmentationPolicy::kSingle) return 1;
-    std::uint64_t sz = 1;
-    if (cfg.segmentation.policy == SegmentationPolicy::kFixed)
-      sz = cfg.segmentation.fixed_size == 0 ? 1 : cfg.segmentation.fixed_size;
-    else if (cfg.segmentation.policy == SegmentationPolicy::kAdaptive)
-      sz = cfg.segmentation.target_size == 0 ? 256 : cfg.segmentation.target_size;
-    return n / sz + (n % sz ? 1 : 0);
+    if (n == 0) return 1;
+    if (const std::uint64_t sz = BlockSize()) return n / sz + (n % sz ? 1 : 0);
+    if (cfg.segmentation.policy == SegmentationPolicy::kCaller) {
+      const auto& cuts = cfg.segmentation.boundaries;
+      return 1 + static_cast<std::uint64_t>(std::lower_bound(cuts.begin(), cuts.end(), n) - cuts.begin());
+    }
+    return 1;
   }
 
   static bool IsStale(const StateReference& r) { return r.freshness_ts && *r.freshness_ts == 0; }
@@ -454,7 +452,7 @@ struct PrefixIndex::Impl {
         return d;
       }
       const TreeNode* child = nullptr;
-      for (auto& c : node->children) if (EdgeStartsWith(c->edge, tokens[i])) { child = c.get(); break; }
+      child = node->ChildFor(tokens[i]);
       if (!child) { leaf(n - i); return d; }
       const std::size_t lcp = CommonPrefix(child->edge, 0, tokens, i);
       if (lcp == child->edge.size()) { node = child; i += lcp; continue; }
@@ -481,17 +479,19 @@ struct PrefixIndex::Impl {
     return true;
   }
 
-  void AddStateRefs(Trie* t, TreeNode* n, const std::vector<StateReference>& refs) {
-    for (const auto& r : refs) if (r.IsWellFormed()) AttachRef(t, n, r);
+  std::size_t AddStateRefs(Trie* t, TreeNode* n, const std::vector<StateReference>& refs) {
+    std::size_t attached = 0;
+    for (const auto& r : refs) if (AttachRef(t, n, r)) ++attached;
+    return attached;
   }
 
   // Per-trie counters only; the caller settles the global ones.
   void FinalizeNew(Trie* t, TreeNode* n, const std::vector<StateReference>& refs,
-                   const std::string& provenance, std::size_t shard) {
+                   const std::string& provenance, std::size_t shard, InsertReport& rep) {
     n->provenance = provenance;
     RefreshIdentity(t, n);
     n->segments = ComputeSegmentsFor(t->compat, Full(n));
-    AddStateRefs(t, n, refs);
+    rep.attached_refs += AddStateRefs(t, n, refs);
     t->nodes += 1;
     t->segments += static_cast<std::uint64_t>(n->segments.size());
     t->tokens += n->token_count;
@@ -509,8 +509,7 @@ struct PrefixIndex::Impl {
 
   TreeNode* TrieInsert(Trie* t, const TokenSequence& tokens,
                        const std::vector<StateReference>& refs,
-                       const std::string& provenance, std::size_t shard) {
-    if (tokens.empty()) return t->root.get();
+                       const std::string& provenance, std::size_t shard, InsertReport& rep) {
     TreeNode* node = t->root.get();
     std::size_t i = 0;
     while (true) {
@@ -519,11 +518,12 @@ struct PrefixIndex::Impl {
           // Adding an invalidated prefix again makes it current under a new
           // generation. What was attached to the retired one does not come back.
           node->active = true;
+          rep.inserted = true;
           t->refs -= static_cast<std::uint64_t>(node->state_refs.size());
           node->state_refs.clear();
         }
         node->generation += 1;
-        AddStateRefs(t, node, refs);
+        rep.attached_refs += AddStateRefs(t, node, refs);
         if (!provenance.empty()) node->provenance = provenance;
         const std::uint64_t had = static_cast<std::uint64_t>(node->segments.size());
         node->segments = ComputeSegmentsFor(t->compat, Full(node));
@@ -531,8 +531,7 @@ struct PrefixIndex::Impl {
         node->stats.last_access_ns = ++access_clock_;
         return node;
       }
-      TreeNode* child = nullptr;
-      for (auto& c : node->children) if (EdgeStartsWith(c->edge, tokens[i])) { child = c.get(); break; }
+      TreeNode* child = node->ChildFor(tokens[i]);
       if (!child) {
         auto c = std::make_unique<TreeNode>();
         c->parent = node;
@@ -540,7 +539,8 @@ struct PrefixIndex::Impl {
         c->depth = node->depth + 1;
         TreeNode* raw = c.get();
         InsertChildSorted(node, std::move(c));
-        FinalizeNew(t, raw, refs, provenance, shard);
+        FinalizeNew(t, raw, refs, provenance, shard, rep);
+        rep.inserted = true;
         return raw;
       }
       std::size_t lcp = CommonPrefix(child->edge, 0, tokens, i);
@@ -573,8 +573,11 @@ struct PrefixIndex::Impl {
       // The references describe the prefix being inserted. The split node is a
       // different, shorter prefix unless the insert ends exactly here.
       static const std::vector<StateReference> kNoRefs;
-      FinalizeNew(t, split, (i + lcp == tokens.size()) ? refs : kNoRefs, provenance, shard);
+      const bool ends_here = i + lcp == tokens.size();
+      FinalizeNew(t, split, ends_here ? refs : kNoRefs, provenance, shard, rep);
       t->footprint -= TokenFootprint(split->edge);  // those tokens moved off the child's edge
+      if (ends_here) { rep.inserted = true; return split; }
+      rep.split = split->id;
       node = split;
       i += lcp;
     }
@@ -590,13 +593,25 @@ struct PrefixIndex::Impl {
     r.token_count = n->token_count;
     r.tokens = Full(n);
     r.content_hash = n->content_hash;
-    if (n->parent) r.parent = n->parent->id;
+    if (n->parent && n->parent->parent) r.parent = n->parent->id;  // the root is not a prefix
     r.branch_depth = n->depth;
     r.segments = n->segments;
     r.state_refs = n->state_refs;
     r.provenance = n->provenance;
     r.active = n->active;
     return Result<PrefixRecord>::Ok(std::move(r));
+  }
+
+  // The path spelled by these nodes, the one nearest to the root first.
+  static PrefixPath PathOf(const std::vector<TreeNode*>& chain) {
+    PrefixPath path;
+    path.token_count = chain.empty() ? 0 : chain.back()->token_count;
+    for (const TreeNode* x : chain) {
+      path.nodes.push_back(x->id);
+      path.edge_labels.push_back(x->edge);
+      path.edge_hex.push_back(TokensText(x->edge));
+    }
+    return path;
   }
 
   bool FindIdEntry(const PrefixId& id, IdEntry& out) {
@@ -656,76 +671,120 @@ struct PrefixIndex::Impl {
     g_nodes_ = nodes; g_tokens_ = tokens; g_footprint_ = fp;
   }
 
-  static double EvictionScoreNode(const EvictionConfig& cfg, const TreeNode* n) {
-    double freq = static_cast<double>(n->stats.hit_count + n->stats.lookup_count);
-    double recency = static_cast<double>(n->stats.last_access_ns);
-    double structural = static_cast<double>(n->children.size());
-    switch (cfg.policy) {
-      case EvictionPolicy::kLruRecency: return recency;
-      case EvictionPolicy::kLfuFrequency: return freq;
-      case EvictionPolicy::kStructuralValue: return structural;
-      case EvictionPolicy::kComposite: break;
+  struct Cand {
+    std::size_t shard;
+    std::string key;
+    PrefixId id;
+    bool active;
+    std::uint64_t hits, used, below;
+    double score = 0;
+  };
+  // Lower scores are evicted first. For the composite policy each part is taken
+  // relative to the largest value among the candidates, so the weights say how much
+  // the parts count.
+  static void Score(const EvictionConfig& cfg, std::vector<Cand>& cands) {
+    std::uint64_t hits = 0, below = 0, oldest = ~0ull, newest = 0;
+    for (const auto& c : cands) {
+      hits = std::max(hits, c.hits); below = std::max(below, c.below);
+      oldest = std::min(oldest, c.used); newest = std::max(newest, c.used);
     }
-    return cfg.frequency_weight * freq + cfg.recency_weight * recency +
-           cfg.structural_weight * structural;
+    auto part = [](std::uint64_t v, std::uint64_t max) {
+      return max ? static_cast<double>(v) / static_cast<double>(max) : 0.0;
+    };
+    for (auto& c : cands) {
+      switch (cfg.policy) {
+        case EvictionPolicy::kLruRecency: c.score = 0; break;  // the order below is by recency
+        case EvictionPolicy::kLfuFrequency: c.score = static_cast<double>(c.hits); break;
+        case EvictionPolicy::kStructuralValue: c.score = static_cast<double>(c.below); break;
+        case EvictionPolicy::kComposite:
+          c.score = cfg.frequency_weight * part(c.hits, hits) +
+                    cfg.recency_weight * part(c.used - oldest, newest - oldest) +
+                    cfg.structural_weight * part(c.below, below);
+          break;
+      }
+    }
   }
 
-  // Remove a node subtree from a trie. returns removed node count.
-  std::size_t RemoveSubtree(std::size_t shard, Trie* t, TreeNode* n, std::string& err) {
-    if (n == t->root.get()) { err = "cannot remove root"; return 0; }
-    if (!n->parent) { err = "orphaned node"; return 0; }
+  // Removes a node and everything below it. Returns the ids that are gone.
+  std::vector<PrefixId> RemoveSubtree(std::size_t shard, Trie* t, TreeNode* n) {
     const Counts before = CountsOf(t);
     std::vector<PrefixId> gone;
     std::vector<TreeNode*> stack{n};
     while (!stack.empty()) {
       TreeNode* cur = stack.back(); stack.pop_back();
       gone.push_back(cur->id);
+      t->by_id.erase(cur->id);
+      t->nodes -= 1;
+      t->prefixes -= 1;
+      t->segments -= static_cast<std::uint64_t>(cur->segments.size());
+      t->refs -= static_cast<std::uint64_t>(cur->state_refs.size());
+      t->tokens -= cur->token_count;
+      t->footprint -= TokenFootprint(cur->edge);
       for (auto& ch : cur->children) stack.push_back(ch.get());
     }
-    // Detach n (and its subtree) by releasing the owning unique_ptr.
+    for (auto* a = n->parent; a; a = a->parent) a->descendant_count -= static_cast<std::int64_t>(gone.size());
     auto& sib = n->parent->children;
     for (std::size_t k = 0; k < sib.size(); ++k)
-      if (sib[k].get() == n) { sib[k].reset(); sib.erase(sib.begin() + static_cast<std::ptrdiff_t>(k)); break; }
-    // Recompute counters and id mappings for the whole trie.
-    RecomputeTrie(shard, t);
+      if (sib[k].get() == n) {
+        DestroySubtree(std::move(sib[k]));
+        sib.erase(sib.begin() + static_cast<std::ptrdiff_t>(k));
+        break;
+      }
     {
       // The ids of removed prefixes no longer resolve; the id map does not keep them.
       std::unique_lock<std::shared_mutex> lk(id_mtx_);
-      for (const auto& id : gone) {
-        auto it = id_index_.find(id);
-        if (it != id_index_.end() && it->second.shard == shard && it->second.key == t->key) id_index_.erase(it);
-      }
+      for (const auto& id : gone) id_index_.erase(id);
     }
-    Settle(before, Counts{}, CountsOf(t));
-    return gone.size();
+    Counts after = CountsOf(t);
+    if (t->root->children.empty()) {  // nothing is left under this key
+      Shard& s = shards_[shard];
+      s.by_key.erase(t->key);
+      for (std::size_t k = 0; k < s.trees.size(); ++k)
+        if (s.trees[k].get() == t) { s.trees.erase(s.trees.begin() + static_cast<std::ptrdiff_t>(k)); break; }
+      after = Counts{};
+    }
+    Settle(before, Counts{}, after);
+    total_evictions_ += gone.size();
+    return gone;
   }
 
-  // Evict up to `target` prefixes, lowest score first. Only a prefix without
-  // descendants is ever removed, so nothing disappears that is not reported;
-  // removing it can expose its parent, which the next round then considers.
-  // Invalidated prefixes go first. `keep`, when set, is left alone.
-  std::vector<PrefixId> EvictLeaves(std::size_t target, const PrefixId* keep) {
-    struct Cand { std::size_t shard; std::string key; PrefixId id; bool active; double score; };
+  bool Evictable(const TreeNode* n) const {
+    return n->parent && (n->children.empty() || !cfg.eviction.protect_ancestors_of_live_descendants);
+  }
+
+  // Evicts prefixes, lowest score first, until `target` are gone. With
+  // protect_ancestors_of_live_descendants only a prefix without descendants is
+  // taken, and removing it can expose its parent, which the next round then
+  // considers. Without it the descendants go too, and can make it more than
+  // `target`. Invalidated prefixes go first. `keep` is left alone. With
+  // `holding_refs`, prefixes that have references are preferred. No locks held.
+  std::vector<PrefixId> EvictPrefixes(std::size_t target, const PrefixId* keep, bool holding_refs) {
     std::vector<PrefixId> removed;
     while (removed.size() < target) {
       std::vector<Cand> cands;
+      bool any_refs = false;
       {
         std::vector<std::unique_lock<std::mutex>> locks;
         for (std::size_t s = 0; s < kNumShards; ++s) locks.emplace_back(shards_[s].mtx);
         for (std::size_t s = 0; s < kNumShards; ++s) {
           for (auto& t : shards_[s].trees) {
             for (TreeNode* n : Preorder(t->root.get())) {
-              if (!n->parent || !n->children.empty()) continue;
-              if (keep && n->id == *keep) continue;
-              cands.push_back(Cand{s, t->key, n->id, n->active, EvictionScoreNode(cfg.eviction, n)});
+              if (!Evictable(n) || (keep && n->id == *keep)) continue;
+              const bool has = !n->state_refs.empty();
+              if (holding_refs && has && !any_refs) { any_refs = true; cands.clear(); }
+              if (any_refs && !has) continue;
+              cands.push_back(Cand{s, t->key, n->id, n->active, n->stats.hit_count, n->stats.last_access_ns,
+                                   static_cast<std::uint64_t>(n->descendant_count)});
             }
           }
         }
       }
       if (cands.empty()) break;
+      Score(cfg.eviction, cands);
       std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.active != b.active) return !a.active;
         if (a.score != b.score) return a.score < b.score;
+        if (a.used != b.used) return a.used < b.used;
         return a.id < b.id;
       });
       const std::size_t had = removed.size();
@@ -736,12 +795,16 @@ struct PrefixIndex::Impl {
         Trie* t = FindTree(sh, c.key);
         if (!t) continue;
         auto it = t->by_id.find(c.id);
-        if (it == t->by_id.end()) continue;
+        if (it == t->by_id.end() || !Evictable(it->second)) continue;
         TreeNode* n = it->second;
-        if (!n->parent || !n->children.empty()) continue;
-        std::string err;
-        RemoveSubtree(c.shard, t, n, err);
-        if (err.empty()) { removed.push_back(c.id); ++total_evictions_; }
+        bool holds_keep = false;
+        if (keep) {
+          auto k = t->by_id.find(*keep);
+          for (auto* a = k == t->by_id.end() ? nullptr : k->second; a; a = a->parent) holds_keep |= a == n;
+        }
+        if (holds_keep) continue;
+        const auto gone = RemoveSubtree(c.shard, t, n);
+        removed.insert(removed.end(), gone.begin(), gone.end());
       }
       if (removed.size() == had) break;
     }
@@ -755,7 +818,7 @@ struct PrefixIndex::Impl {
     while (true) {
       if (i >= request.size()) break;
       TreeNode* child = nullptr;
-      for (auto& c : node->children) if (EdgeStartsWith(c->edge, request[i])) { child = c.get(); break; }
+      child = node->ChildFor(request[i]);
       if (!child) break;
       std::size_t lcp = CommonPrefix(child->edge, 0, request, i);
       // Only descend when the child edge is entirely consumed (the request is
@@ -872,13 +935,39 @@ std::vector<PrefixMatch> PrefixIndex::AllMatches(const CompatibilityKey& compat,
     }
     if (i >= request.size()) break;
     TreeNode* child = nullptr;
-    for (auto& c : node->children) if (EdgeStartsWith(c->edge, request[i])) { child = c.get(); break; }
+    child = node->ChildFor(request[i]);
     if (!child) break;
     std::size_t lcp = CommonPrefix(child->edge, 0, request, i);
     if (lcp != child->edge.size()) break;
     i += lcp;
     node = child;
   }
+  return out;
+}
+
+std::vector<PrefixRecord> PrefixIndex::MatchedRecords(const CompatibilityKey& compat,
+                                                      const TokenSequence& request,
+                                                      PrefixPath* path) {
+  auto& impl = *impl_;
+  const std::string key = compat.IdentityHex();
+  auto& sh = impl.ShardAt(impl.KeyShard(key));
+  std::lock_guard<std::mutex> lk(sh.mtx);
+  std::vector<PrefixRecord> out;
+  Trie* t = impl.FindTree(sh, key);
+  if (!t) return out;
+  std::vector<TreeNode*> chain;  // the matched prefixes, longest first
+  for (TreeNode* n = impl.Walk(t, request).node; n && n->parent; n = n->parent) chain.push_back(n);
+  while (!chain.empty() && !chain.front()->active) chain.erase(chain.begin());
+  if (chain.empty()) return out;
+  TreeNode* best = chain.front();
+  best->stats.lookup_count += 1;
+  best->stats.hit_count += 1;
+  best->stats.reused_tokens += best->token_count;
+  best->stats.last_access_ns = ++impl.access_clock_;
+  if (best->token_count == request.size()) best->stats.exact_hit_count += 1; else best->stats.partial_hit_count += 1;
+  std::reverse(chain.begin(), chain.end());
+  if (path) *path = Impl::PathOf(chain);
+  for (TreeNode* n : chain) if (n->active) out.push_back(impl.MaterializeRecord(t, n).value_or_throw());
   return out;
 }
 
@@ -894,43 +983,60 @@ std::uint64_t PrefixIndex::CommonPrefixLength(const CompatibilityKey& compat,
 Result<PrefixRecord> PrefixIndex::Insert(const CompatibilityKey& compat,
                                          const TokenSequence& tokens,
                                          const std::vector<StateReference>& refs,
-                                         const std::string& provenance) {
+                                         const std::string& provenance,
+                                         InsertReport* report) {
+  using R = Result<PrefixRecord>;
   auto& impl = *impl_;
-  std::string key = compat.IdentityHex();
-  std::size_t shard = impl.KeyShard(key);
-  const std::uint64_t cap = impl.cfg.capacity.max_prefixes;
-  const bool hard = !impl.cfg.eviction.auto_evict;
-  Result<PrefixRecord> res;
-  {
-    auto& sh = impl.ShardAt(shard);
-    std::lock_guard<std::mutex> lk(sh.mtx);
-    Trie* t = impl.FindTree(sh, key);
-    // Hard bounds (auto_evict off): work out exactly what this insert adds and take
-    // that room before anything changes, so a bound is never passed and a refused
-    // insert leaves nothing behind.
-    Impl::Counts held;
-    if (hard) {
-      held = impl.PlanInsert(t, tokens, refs);
-      if (const char* full = impl.Reserve(held))
-        return Result<PrefixRecord>::Err(Error{ErrorCode::kCapacityExceeded, full});
+  if (tokens.empty()) return R::Err(Error{ErrorCode::kInvalidArgument, "a prefix needs at least one token"});
+  if (auto ok = ValidateTokenCount(tokens.size()); ok.is_err()) return R::Err(ok.error());
+  if (impl.SegmentCountFor(tokens.size()) > pf_internal::kMaxSegments)
+    return R::Err(Error{ErrorCode::kInvalidArgument, "the prefix has too many segments"});
+  if (!TextFits(compat) || provenance.size() > pf_internal::kMaxText)
+    return R::Err(Error{ErrorCode::kInvalidArgument, "compatibility or provenance text is too long"});
+  if (refs.size() > pf_internal::kMaxRefs) return R::Err(Error{ErrorCode::kInvalidArgument, "too many state references"});
+  for (const auto& ref : refs)
+    if (auto ok = CheckRef(ref); ok.is_err()) return R::Err(ok.error());
+
+  const std::string key = compat.IdentityHex();
+  const std::size_t shard = impl.KeyShard(key);
+  const PrefixId self = PrefixId::FromContentHash(ComputePrefixContentHash(impl.cfg.ns, compat, tokens));
+  InsertReport local;
+  InsertReport& rep = report ? *report : local;
+  rep = InsertReport{};
+  // Work out exactly what this insert adds and take that room before anything
+  // changes, so a bound is never passed and a refused insert leaves nothing behind.
+  for (;;) {
+    Impl::Counts need;
+    const char* full = nullptr;
+    {
+      auto& sh = impl.ShardAt(shard);
+      std::lock_guard<std::mutex> lk(sh.mtx);
+      Trie* t = impl.FindTree(sh, key);
+      need = impl.PlanInsert(t, tokens, refs);
+      full = impl.Reserve(need);
+      if (!full) {
+        if (t) {
+          auto it = t->by_id.find(self);
+          if (it != t->by_id.end() && it->second->active &&
+              it->second->state_refs.size() + need.refs > pf_internal::kMaxRefs) {
+            impl.Release(need);
+            return R::Err(Error{ErrorCode::kCapacityExceeded, "too many state references on one prefix"});
+          }
+        }
+        const Impl::Counts before = Impl::CountsOf(t);
+        if (!t) t = impl.GetOrCreateTree(sh, compat);
+        TreeNode* n = impl.TrieInsert(t, tokens, refs, provenance, shard, rep);
+        impl.Settle(before, need, Impl::CountsOf(t));
+        return impl.MaterializeRecord(t, n);
+      }
     }
-    const Impl::Counts before = Impl::CountsOf(t);
-    if (!t) t = impl.GetOrCreateTree(sh, compat);
-    TreeNode* n = impl.TrieInsert(t, tokens, refs, provenance, shard);
-    impl.Settle(before, held, Impl::CountsOf(t));
-    res = impl.MaterializeRecord(t, n);
+    if (!impl.cfg.eviction.auto_evict) return R::Err(Error{ErrorCode::kCapacityExceeded, full});
+    // Nothing is evicted for a prefix that an empty index could not hold either.
+    if (const char* never = impl.NeverFits(impl.PlanInsert(nullptr, tokens, refs)))
+      return R::Err(Error{ErrorCode::kCapacityExceeded, never});
+    if (const char* still = impl.MakeRoom(need, self, rep.evicted))
+      return R::Err(Error{ErrorCode::kCapacityExceeded, still});
   }
-  // Post-insert enforcement: when auto_evict is on, evict after the insert so the
-  // capacity bound is held immediately (even when one insert branches into
-  // intermediate prefixes). Room is made with other prefixes first; the bound
-  // still wins when that is not enough.
-  if (!hard && impl.g_prefixes_.load() > cap) {
-    const PrefixId added = res.value().id;
-    impl.EvictLeaves(static_cast<std::size_t>(impl.g_prefixes_.load() - cap), &added);
-    const std::uint64_t cur = impl.g_prefixes_.load();
-    if (cur > cap) impl.EvictLeaves(static_cast<std::size_t>(cur - cap), nullptr);
-  }
-  return res;
 }
 
 Result<void> PrefixIndex::Invalidate(const PrefixId& id, bool subtree) {
@@ -987,7 +1093,6 @@ Result<std::size_t> PrefixIndex::Remove(const PrefixId& id, bool cascade) {
   auto& impl = *impl_;
   IdEntry loc;
   if (!impl.FindIdEntry(id, loc)) return Result<std::size_t>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
-  std::size_t removed = 0;
   {
     auto& sh = impl.ShardAt(loc.shard);
     std::lock_guard<std::mutex> lk(sh.mtx);
@@ -996,16 +1101,12 @@ Result<std::size_t> PrefixIndex::Remove(const PrefixId& id, bool cascade) {
     auto it = t->by_id.find(id);
     if (it == t->by_id.end()) return Result<std::size_t>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
     TreeNode* n = it->second;
-    std::string err;
     if (!cascade && !n->IsLeaf()) {
       // only allow removing a leaf unless cascade
       return Result<std::size_t>::Err(Error{ErrorCode::kInvalidState, "cannot remove prefix with live descendants without cascade"});
     }
-    removed = impl.RemoveSubtree(loc.shard, t, n, err);
-    if (!err.empty()) return Result<std::size_t>::Err(Error{ErrorCode::kInvalidState, err});
+    return Result<std::size_t>::Ok(impl.RemoveSubtree(loc.shard, t, n).size());
   }
-  ++impl.total_evictions_;
-  return Result<std::size_t>::Ok(removed);
 }
 
 // ---- lookup by id ----
@@ -1038,14 +1139,7 @@ Result<PrefixPath> PrefixIndex::Path(const PrefixId& id) {
   std::vector<TreeNode*> chain;
   for (auto* x = n; x && x->parent; x = x->parent) chain.push_back(x);
   std::reverse(chain.begin(), chain.end());  // root-adjacent first
-  PrefixPath path;
-  path.token_count = n->token_count;
-  for (TreeNode* x : chain) {
-    path.nodes.push_back(x->id);
-    path.edge_labels.push_back(x->edge);
-    path.edge_hex.push_back(TokensText(x->edge));
-  }
-  return Result<PrefixPath>::Ok(std::move(path));
+  return Result<PrefixPath>::Ok(Impl::PathOf(chain));
 }
 
 Result<std::vector<PrefixRecord>> PrefixIndex::Ancestors(const PrefixId& id) {
@@ -1125,7 +1219,6 @@ Result<std::vector<PrefixRecord>> PrefixIndex::BranchPoints(const PrefixId& id) 
 
 Result<std::vector<PrefixRecord>> PrefixIndex::CommonAncestors(const PrefixId& a, const PrefixId& b) {
   auto& impl = *impl_;
-  PrefixId pa = a, pb = b;
   auto rek = [&](const PrefixId& x) -> Result<std::vector<PrefixId>> {
     // walk ancestor chain (including self) using the id lookup
     std::vector<PrefixId> ids;
@@ -1153,26 +1246,28 @@ Result<std::vector<PrefixRecord>> PrefixIndex::CommonAncestors(const PrefixId& a
 }
 
 // ---- composition / slicing ----
-Result<PrefixRecord> PrefixIndex::Slice(const PrefixId& id, std::uint64_t n) {
+Result<PrefixRecord> PrefixIndex::Slice(const PrefixId& id, std::uint64_t n, InsertReport* report) {
   auto src = Get(id);
   if (src.is_err()) return src;
   if (n == 0) return Result<PrefixRecord>::Err(Error{ErrorCode::kInvalidArgument, "slice length must be > 0"});
   if (n > src.value().token_count) return Result<PrefixRecord>::Err(Error{ErrorCode::kInvalidArgument, "slice length exceeds prefix length"});
   if (n == src.value().token_count) return src;
   TokenSequence target(src.value().tokens.begin(), src.value().tokens.begin() + static_cast<std::ptrdiff_t>(n));
-  return Insert(src.value().compat, target, {}, "slice:" + id.ToString());
+  return Insert(src.value().compat, target, {}, "slice:" + id.ToString(), report);
 }
 
-Result<PrefixRecord> PrefixIndex::Append(const PrefixId& id, const TokenSequence& suffix) {
+Result<PrefixRecord> PrefixIndex::Append(const PrefixId& id, const TokenSequence& suffix,
+                                         InsertReport* report) {
   auto src = Get(id);
-  if (src.is_err()) return src;
+  if (src.is_err() || suffix.empty()) return src;
   TokenSequence target = src.value().tokens;
   target.insert(target.end(), suffix.begin(), suffix.end());
-  return Insert(src.value().compat, target, {}, "append:" + id.ToString());
+  return Insert(src.value().compat, target, {}, "append:" + id.ToString(), report);
 }
 
 Result<PrefixRecord> PrefixIndex::Compose(const CompatibilityKey& compat,
-                                          const std::vector<PrefixId>& pieces) {
+                                          const std::vector<PrefixId>& pieces,
+                                          InsertReport* report) {
   TokenSequence total;
   for (const auto& pid : pieces) {
     auto r = Get(pid);
@@ -1182,11 +1277,11 @@ Result<PrefixRecord> PrefixIndex::Compose(const CompatibilityKey& compat,
     }
     total.insert(total.end(), r.value().tokens.begin(), r.value().tokens.end());
   }
-  return Insert(compat, total, {}, "compose");
+  return Insert(compat, total, {}, "compose", report);
 }
 
-Result<PrefixRecord> PrefixIndex::Fork(const PrefixId& id, const TokenSequence& suffix) {
-  return Append(id, suffix);
+Result<PrefixRecord> PrefixIndex::Fork(const PrefixId& id, const TokenSequence& suffix, InsertReport* report) {
+  return Append(id, suffix, report);
 }
 
 // ---- segmentation ----
@@ -1198,36 +1293,48 @@ Result<std::vector<PrefixSegment>> PrefixIndex::Segments(const PrefixId& id) {
 
 // ---- state references ----
 Result<std::vector<StateReference>> PrefixIndex::AttachState(const PrefixId& id,
-                                                             const StateReference& ref) {
-  if (!ref.IsWellFormed()) return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kInvalidArgument, "malformed state reference"});
+                                                             const StateReference& ref,
+                                                             std::vector<PrefixId>* evicted) {
+  using R = Result<std::vector<StateReference>>;
+  if (auto ok = CheckRef(ref); ok.is_err()) return R::Err(ok.error());
   auto& impl = *impl_;
-  IdEntry loc;
-  if (!impl.FindIdEntry(id, loc)) return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
-  auto& sh = impl.ShardAt(loc.shard);
-  std::lock_guard<std::mutex> lk(sh.mtx);
-  Trie* t = impl.FindTree(sh, loc.key);
-  if (!t) return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
-  auto it = t->by_id.find(id);
-  if (it == t->by_id.end()) return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
-  TreeNode* n = it->second;
-  bool known = false;
-  for (auto& e : n->state_refs) {
-    if (e.Key() != ref.Key()) continue;
-    known = true;
-    if (ref.generation < e.generation)
-      return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kStaleGeneration, "an attached reference to this object has a newer generation"});
-    break;
+  for (;;) {
+    {
+      IdEntry loc;
+      if (!impl.FindIdEntry(id, loc)) return R::Err(Error{ErrorCode::kNotFound, "no such prefix"});
+      auto& sh = impl.ShardAt(loc.shard);
+      std::lock_guard<std::mutex> lk(sh.mtx);
+      Trie* t = impl.FindTree(sh, loc.key);
+      if (!t) return R::Err(Error{ErrorCode::kNotFound, "no such prefix"});
+      auto it = t->by_id.find(id);
+      if (it == t->by_id.end()) return R::Err(Error{ErrorCode::kNotFound, "no such prefix"});
+      TreeNode* n = it->second;
+      if (!n->active) return R::Err(Error{ErrorCode::kInvalidState, "the prefix was invalidated"});
+      bool known = false;
+      for (auto& e : n->state_refs) {
+        if (e.Key() != ref.Key()) continue;
+        known = true;
+        if (ref.generation < e.generation)
+          return R::Err(Error{ErrorCode::kStaleGeneration, "an attached reference to this object has a newer generation"});
+        break;
+      }
+      if (!known && n->state_refs.size() >= pf_internal::kMaxRefs)
+        return R::Err(Error{ErrorCode::kCapacityExceeded, "too many state references on one prefix"});
+      Impl::Counts held;
+      held.refs = known ? 0 : 1;
+      if (Impl::TryAdd(impl.g_refs_, held.refs, impl.cfg.capacity.max_state_references)) {
+        const Impl::Counts before = Impl::CountsOf(t);
+        impl.AttachRef(t, n, ref);
+        impl.Settle(before, held, Impl::CountsOf(t));
+        return R::Ok(n->state_refs);
+      }
+    }
+    if (!impl.cfg.eviction.auto_evict) return R::Err(Error{ErrorCode::kCapacityExceeded, "reference capacity reached"});
+    Impl::Counts need;
+    need.refs = 1;
+    std::vector<PrefixId> unused;
+    if (const char* full = impl.MakeRoom(need, id, evicted ? *evicted : unused)) return R::Err(Error{ErrorCode::kCapacityExceeded, full});
   }
-  Impl::Counts held;
-  if (!known && !impl.cfg.eviction.auto_evict) {
-    if (!Impl::TryAdd(impl.g_refs_, 1, impl.cfg.capacity.max_state_references))
-      return Result<std::vector<StateReference>>::Err(Error{ErrorCode::kCapacityExceeded, "reference capacity reached"});
-    held.refs = 1;
-  }
-  const Impl::Counts before = Impl::CountsOf(t);
-  impl.AttachRef(t, n, ref);
-  impl.Settle(before, held, Impl::CountsOf(t));
-  return Result<std::vector<StateReference>>::Ok(n->state_refs);
 }
 
 Result<void> PrefixIndex::RetireState(const PrefixId& id, const StateReference& ref) {
@@ -1240,19 +1347,25 @@ Result<void> PrefixIndex::RetireState(const PrefixId& id, const StateReference& 
   if (!t) return Result<void>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
   auto it = t->by_id.find(id);
   if (it == t->by_id.end()) return Result<void>::Err(Error{ErrorCode::kNotFound, "no such prefix"});
-  TreeNode* n = it->second;
-  auto& vec = n->state_refs;
-  const Impl::Counts before = Impl::CountsOf(t);
+  auto& vec = it->second->state_refs;
   for (std::size_t k = 0; k < vec.size(); ++k) {
-    if (vec[k].Key() == ref.Key()) { vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(k)); if (t->refs > 0) --t->refs; break; }
+    if (vec[k].Key() != ref.Key()) continue;
+    if (ref.generation != 0 && ref.generation < vec[k].generation)
+      return Result<void>::Err(Error{ErrorCode::kStaleGeneration, "a newer generation of this object is attached"});
+    const Impl::Counts before = Impl::CountsOf(t);
+    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(k));
+    --t->refs;
+    impl.Settle(before, Impl::Counts{}, Impl::CountsOf(t));
+    return Result<void>::Ok();
   }
-  impl.Settle(before, Impl::Counts{}, Impl::CountsOf(t));
-  return Result<void>::Ok();
+  return Result<void>::Err(Error{ErrorCode::kNotFound, "no such state reference"});
 }
 
 Result<void> PrefixIndex::InvalidateStateByObject(const std::string& ns,
-                                                  const std::string& object_id) {
+                                                  const std::string& object_id,
+                                                  std::size_t* marked) {
   auto& impl = *impl_;
+  if (marked) *marked = 0;
   std::vector<std::unique_lock<std::mutex>> locks;
   for (std::size_t s = 0; s < kNumShards; ++s) locks.emplace_back(impl.shards_[s].mtx);
   for (auto& sh : impl.shards_) {
@@ -1264,6 +1377,7 @@ Result<void> PrefixIndex::InvalidateStateByObject(const std::string& ns,
           if (vec[k].ns == ns && vec[k].object_id == object_id) {
             vec[k].generation += 1;
             vec[k].freshness_ts = std::uint64_t{0};  // stale, timestamped or not
+            if (marked) ++*marked;
           }
         }
       }
@@ -1275,7 +1389,7 @@ Result<void> PrefixIndex::InvalidateStateByObject(const std::string& ns,
 // ---- eviction ----
 Result<std::vector<PrefixId>> PrefixIndex::Evict(std::size_t target) {
   if (target == 0) return Result<std::vector<PrefixId>>::Ok({});
-  return Result<std::vector<PrefixId>>::Ok(impl_->EvictLeaves(target, nullptr));
+  return Result<std::vector<PrefixId>>::Ok(impl_->EvictPrefixes(target, nullptr, false));
 }
 
 // ---- counters ----
@@ -1285,6 +1399,8 @@ std::uint64_t PrefixIndex::SegmentCount() const { return impl_->g_segments_.load
 std::uint64_t PrefixIndex::ReferenceCount() const { return impl_->g_refs_.load(); }
 std::uint64_t PrefixIndex::TokenFootprintBytes() const { return impl_->g_footprint_.load(); }
 std::uint64_t PrefixIndex::PrefixTokens() const { return impl_->g_tokens_.load(); }
+std::uint64_t PrefixIndex::InvalidationCount() const { return impl_->total_invalidations_.load(); }
+std::uint64_t PrefixIndex::EvictionCount() const { return impl_->total_evictions_.load(); }
 
 // ---- statistics ----
 Result<PrefixStatistics> PrefixIndex::Statistics(const PrefixId& id) {
@@ -1337,7 +1453,8 @@ PrefixSnapshot PrefixIndex::Snapshot(const CompatibilityKey* compat_filter) {
   auto& impl = *impl_;
   PrefixSnapshot snap;
   auto all = ListAll();
-  snap.captured_at_ns = static_cast<std::int64_t>(impl.access_clock_.load());
+  snap.sequence = ++impl.snapshots_;
+  snap.captured_at_ns = WallClockNs();
   if (compat_filter) snap.compat = *compat_filter;
   for (auto& r : all.value_or(std::vector<PrefixRecord>{})) {
     if (compat_filter && !(r.compat == *compat_filter)) continue;
@@ -1362,12 +1479,9 @@ std::string PrefixIndex::DebugDump() const {
     std::sort(ts.begin(), ts.end(), [](const Trie* a, const Trie* b) { return a->key < b->key; });
     for (const Trie* t : ts) {
       os << "tree[" << s << "] compat=" << t->compat.IdentityHex() << " pk=" << t->prefixes << " nodes=" << t->nodes << "\n";
-      std::function<void(const TreeNode*, int)> rec = [&](const TreeNode* n, int depth) {
-        os << std::string(static_cast<std::size_t>(depth) * 2, ' ') << "| " << n->id.ToString() << " len=" << n->token_count
+      for (const TreeNode* n : Impl::Preorder(t->root.get()))
+        os << std::string((static_cast<std::size_t>(n->depth) + 1) * 2, ' ') << "| " << n->id.ToString() << " len=" << n->token_count
            << (n->active ? "" : " [inactive]") << " edge=[" << TokensText(n->edge) << "]\n";
-        for (auto& c : n->children) rec(c.get(), depth + 1);
-      };
-      rec(t->root.get(), 1);
     }
   }
   return os.str();
@@ -1479,7 +1593,7 @@ Result<std::size_t> PrefixIndex::DeserializeBinary(std::string_view bytes,
       if (!parent_idx) return corrupt("parent index");
       auto ecnt = r.U64();
       if (!ecnt) return corrupt("edge count");
-      if (*ecnt > (1u << 24)) return corrupt("edge count implausible");
+      if (*ecnt > kMaxPrefixTokens) return corrupt("edge count implausible");
       TreeNode n;
       n.edge.reserve(static_cast<std::size_t>(*ecnt));
       for (std::uint64_t e = 0; e < *ecnt; ++e) {
@@ -1500,13 +1614,13 @@ Result<std::size_t> PrefixIndex::DeserializeBinary(std::string_view bytes,
       auto act = r.U8(); if (!act) return corrupt("active");
       n.active = *act != 0;
       auto dep = r.U32(); if (!dep) return corrupt("depth");
-      auto prov = r.Str(1u << 20); if (!prov) return corrupt("provenance");
+      auto prov = r.Str(pf_internal::kMaxText); if (!prov) return corrupt("provenance");
       n.provenance = *prov;
       auto s_cnt = r.U64();
-      if (!s_cnt || *s_cnt > 1000000) return corrupt("segment count");
+      if (!s_cnt || *s_cnt > pf_internal::kMaxSegments) return corrupt("segment count");
       for (std::uint64_t si = 0; si < *s_cnt; ++si) { auto sg = RSeg(r); if (!sg) return corrupt("segment"); n.segments.push_back(std::move(*sg)); }
       auto rf_cnt = r.U64();
-      if (!rf_cnt || *rf_cnt > 1000000) return corrupt("ref count");
+      if (!rf_cnt || *rf_cnt > pf_internal::kMaxRefs) return corrupt("ref count");
       for (std::uint64_t ri = 0; ri < *rf_cnt; ++ri) { auto rf = RRef(r); if (!rf) return corrupt("ref"); n.state_refs.push_back(std::move(*rf)); }
       // What a node says about itself must follow from where it sits: a blob that
       // was written for another namespace or compatibility, or whose structure
@@ -1552,8 +1666,14 @@ Result<std::size_t> PrefixIndex::DeserializeBinary(std::string_view bytes,
         chain.push_back(raw);
       }
     }
+    if (t->root->children.empty()) {  // written by a version that kept empty trees
+      sh.by_key.erase(key);
+      sh.trees.pop_back();
+      continue;
+    }
     st.RecomputeTrie(shard, t);
   }
+  if (r.remaining() != 0) return corrupt("bytes after the last tree");
   st.RebuildGlobalCounters();
   if (!st.cfg.eviction.auto_evict &&
       (st.g_prefixes_.load() > cap.max_prefixes || st.g_nodes_.load() > cap.max_nodes_total ||
@@ -1578,10 +1698,11 @@ Result<std::size_t> PrefixIndex::DeserializeBinary(std::string_view bytes,
     live.g_prefixes_ = st.g_prefixes_.load(); live.g_segments_ = st.g_segments_.load();
     live.g_refs_ = st.g_refs_.load(); live.g_nodes_ = st.g_nodes_.load();
     live.g_tokens_ = st.g_tokens_.load(); live.g_footprint_ = st.g_footprint_.load();
-    live.total_invalidations_ = 0; live.total_evictions_ = 0;
   }
-  if (live.cfg.eviction.auto_evict && live.g_prefixes_.load() > cap.max_prefixes)
-    live.EvictLeaves(static_cast<std::size_t>(live.g_prefixes_.load() - cap.max_prefixes), nullptr);
+  if (live.cfg.eviction.auto_evict) {
+    std::vector<PrefixId> evicted;
+    live.MakeRoom(Impl::Counts{}, PrefixId{}, evicted);
+  }
   return Result<std::size_t>::Ok(live.g_prefixes_.load());
 }
 void PrefixIndex::Clear() {
@@ -1598,7 +1719,27 @@ void PrefixIndex::Clear() {
   }
   impl.g_prefixes_ = 0; impl.g_segments_ = 0; impl.g_refs_ = 0;
   impl.g_nodes_ = 0; impl.g_tokens_ = 0; impl.g_footprint_ = 0;
-  impl.total_invalidations_ = 0; impl.total_evictions_ = 0;
+}
+
+std::uint64_t PrefixSnapshot::SizeBytesApprox() const {
+  auto compat_bytes = [](const CompatibilityKey& c) {
+    std::uint64_t n = c.model.size() + c.tokenizer.size() + c.tokenization_version.size() + c.vocabulary.size() +
+                      c.special_token_policy.size() + c.prompt_template.size() + c.position_encoding.size() +
+                      c.kv_layout.size() + c.runtime_format.size();
+    for (const auto& kv : c.extra) n += sizeof(kv) + kv.first.size() + kv.second.size();
+    return n;
+  };
+  auto ref_bytes = [&](const StateReference& r) {
+    return sizeof(r) + r.ns.size() + r.object_id.size() + r.location_hint.size() + r.integrity_token.size() +
+           compat_bytes(r.compatibility);
+  };
+  std::uint64_t total = sizeof(*this) + compat_bytes(compat);
+  for (const auto& r : records) {
+    total += sizeof(r) + r.ns.size() + r.provenance.size() + compat_bytes(r.compat) + r.tokens.size() * sizeof(TokenId);
+    for (const auto& s : r.segments) total += sizeof(s) + (s.state_ref ? ref_bytes(*s.state_ref) - sizeof(StateReference) : 0);
+    for (const auto& ref : r.state_refs) total += ref_bytes(ref);
+  }
+  return total;
 }
 
 }  // namespace prefix_fabric

@@ -19,7 +19,6 @@ PF_TEST(Concurrency_MixedOperations) {
   CompatibilityKey ca = C();
   PrefixStore::Options o; o.ns = "conc"; o.default_compat = ca; o.segmentation.policy = SegmentationPolicy::kSingle; o.capacity = CapacityPolicy::Defaults(); o.eviction.auto_evict = false;
   PrefixStore store(o);
-  std::atomic<bool> done{false};
   std::atomic<int> errors{0};
   std::vector<std::thread> threads;
   // Insertion threads.
@@ -150,4 +149,5 @@ PF_TEST(Concurrency_CountersSurviveRemovals) {
   std::remove(path.c_str());
 }
 
-int main() { return pftest::RunAll(); }
+int main(int argc, char** argv) { return pftest::RunAll(argc, argv); }
+

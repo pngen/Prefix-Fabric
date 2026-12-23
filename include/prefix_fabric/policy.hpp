@@ -53,12 +53,16 @@ enum class EvictionPolicy : int {
 
 struct EvictionConfig {
   EvictionPolicy policy = EvictionPolicy::kComposite;
+  // true: only prefixes without descendants are evicted. false: any prefix can be,
+  // and its descendants go with it.
   bool protect_ancestors_of_live_descendants = true;
   bool auto_evict = false;   // when true, inserts evict to stay within capacity
-  std::uint64_t max_prefixes = 100'000;      // triggers eviction
+  // With auto_evict: evict beyond this many prefixes. CapacityPolicy::max_prefixes
+  // applies as well; 0 leaves only that one.
+  std::uint64_t max_prefixes = 100'000;
   double recency_weight = 0.4;
   double frequency_weight = 0.4;
-  double structural_weight = 0.2;            // value of a shared branch point
+  double structural_weight = 0.2;            // per descendant
 };
 
 }  // namespace prefix_fabric

@@ -20,7 +20,7 @@ static void Report(const char* op, std::size_t n, double total_ns) {
 }
 
 int main() {
-  std::printf("Prefix Fabric benchmarks (Windows x64, MSVC)\n");
+  std::printf("Prefix Fabric benchmarks\n");
   std::printf("scaling points: 1, 10, 100, 1000, 10000, 100000 prefixes\n");
   for (std::size_t scale : {1ul, 10ul, 100ul, 1000ul, 10000ul, 100000ul}) {
     std::printf("\n=== scale = %zu ===\n", scale);
@@ -37,7 +37,7 @@ int main() {
       // Tokens share long common prefixes via a branching structure.
       std::size_t x = i;
       for (int j = 0; j < 12; ++j) { t.push_back(static_cast<TokenId>(x % 16)); x = x / 16 + (x % 4); }
-      store.Add(ca, t, {}, "bench");
+      if (store.Add(ca, t, {}, "bench").is_err()) { std::printf("insert failed\n"); return 1; }
       if (i % 1000 == 0) seqs.push_back(t);
     }
     auto t1 = Clock::now(); Report("insert (batch)", scale, ns(t0, t1));
@@ -45,7 +45,7 @@ int main() {
     if (seqs.empty()) continue;
     // Exact lookup.
     auto e0 = Clock::now();
-    for (std::size_t i = 0; i < seqs.size(); ++i) { PrefixMatch m = store.ExactMatch(seqs[i], &ca); (void)m; }
+    for (std::size_t i = 0; i < seqs.size(); ++i) { if (!store.ExactMatch(seqs[i], &ca).is_matched()) { std::printf("a stored prefix was not found\n"); return 1; } }
     auto e1 = Clock::now(); Report("exact lookup", seqs.size(), ns(e0, e1));
 
     // Longest-prefix lookup.

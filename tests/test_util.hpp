@@ -1,7 +1,10 @@
 // Prefix Fabric - minimal test harness.
 // Copyright 2026 Summon Software Labs. Licensed under Apache-2.0.
 #pragma once
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -34,14 +37,25 @@ class Reporter {
   }
 };
 
-int RunAll() {
+// Runs the cases named on the command line, or all of them.
+inline int RunAll(int argc = 0, char** argv = nullptr) {
+  const std::vector<std::string> wanted(argv + std::min(argc, 1), argv + argc);
+  if (!wanted.empty()) {
+    std::vector<TestCase> chosen;
+    for (const auto& name : wanted) {
+      const auto it = std::find_if(Registry().begin(), Registry().end(), [&](const TestCase& t) { return t.name == name; });
+      if (it == Registry().end()) { std::printf("no test named %s\n", name.c_str()); return 2; }
+      chosen.push_back(*it);
+    }
+    Registry() = std::move(chosen);
+  }
   int passed = 0;
   for (auto& tc : Registry()) {
     CurrentFailures() = 0;
     std::printf("RUN %s\n", tc.name.c_str());
-    bool threw = false;
-    try { tc.fn(); } catch (const std::exception& e) { ++Failures(); ++CurrentFailures(); std::printf("    [THREW] %s\n", e.what()); threw = true; }
-    catch (...) { ++Failures(); ++CurrentFailures(); std::printf("    [THREW] unknown\n"); threw = true; }
+    std::fflush(stdout);
+    try { tc.fn(); } catch (const std::exception& e) { ++Failures(); ++CurrentFailures(); std::printf("    [THREW] %s\n", e.what()); }
+    catch (...) { ++Failures(); ++CurrentFailures(); std::printf("    [THREW] unknown\n"); }
     if (CurrentFailures() == 0) { ++passed; std::printf("  PASS\n"); } else { std::printf("  FAIL (%d)\n", CurrentFailures()); }
   }
   std::printf("\n=== %d/%zu tests passed, %d checks, %d failures ===\n", passed, Registry().size(), Checks(), Failures());

@@ -211,4 +211,5 @@ PF_TEST(Persistence_BoundsApplyToFiles) {
   std::remove(path.c_str());
 }
 
-int main() { return pftest::RunAll(); }
+int main(int argc, char** argv) { return pftest::RunAll(argc, argv); }
+

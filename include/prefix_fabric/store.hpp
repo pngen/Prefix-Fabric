@@ -27,7 +27,6 @@ namespace prefix_fabric {
 // records and returns them.
 class PrefixStore {
  public:
-  // config: index configuration. persistence_dir_for_save is optional.
   struct Options {
     Namespace ns = "default";
     CompatibilityKey default_compat;
@@ -112,11 +111,20 @@ class PrefixStore {
   Result<std::size_t> LoadFromFile(const std::string& path);
 
   // --- events and subscriptions (callbacks run outside internal locks) ---
+  // Lets the owner of the store (the coordinator) add an event of its own. A stale
+  // authority rejection is counted in RuntimeStats too.
+  void Report(EventType type, const std::string& detail);
   struct SubscriptionHandle { std::uint64_t id; };
   Result<SubscriptionHandle> Subscribe(std::function<void(const PrefixEvent&)> cb,
                                        std::vector<EventType> filter = {});
+  // A subscriber gets the events that follow its subscription. The store may be
+  // used, and destroyed, inside a callback.
+  // After Unsubscribe returns the callback is not running and will not run again
+  // (called inside a callback it does not wait).
   void Unsubscribe(std::uint64_t id);
-  void DrainEvents();   // process queued events synchronously
+  // Returns when every event emitted before the call was delivered. Does nothing
+  // inside a callback.
+  void DrainEvents();
 
  private:
   struct Impl;

@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,14 +31,22 @@ struct IndexConfig {
   EvictionConfig eviction;                     // deterministic eviction policy
 };
 
+// What one insert changed.
+struct InsertReport {
+  bool inserted = false;                 // false: nothing had to be inserted
+  std::optional<PrefixId> split;         // shorter prefix created where paths part
+  std::size_t attached_refs = 0;         // references attached or replaced
+  std::vector<PrefixId> evicted;         // prefixes that made room (auto_evict)
+};
+
 // A structural prefix index: a sharded collection of compressed radix tries
 // over token sequences, one trie per (namespace, compatibility identity).
 //
 // Prefix Fabric owns ONLY structure + prefix metadata here. It never owns the
 // bytes referenced by StateReferences.
 //
-// The index is internally synchronised (readers on a compat tree run without
-// taking a global lock; structural mutation is serialised per shard). For a
+// The index is internally synchronised: operations on one compat tree take turns
+// on the lock of its shard, and there is no global lock around a lookup. For a
 // higher-level API with policy, events, persistence and reference management,
 // use PrefixStore.
 class PrefixIndex {
@@ -56,6 +65,12 @@ class PrefixIndex {
                                  const TokenSequence& request);
   PrefixMatch ExactMatch(const CompatibilityKey& compat,
                          const TokenSequence& request);
+  // Every stored prefix of the request as a full record, shortest first, all taken
+  // at one moment. It counts as one use of the longest one. `path` receives the
+  // structural path of the longest one.
+  std::vector<PrefixRecord> MatchedRecords(const CompatibilityKey& compat,
+                                           const TokenSequence& request,
+                                           PrefixPath* path = nullptr);
   std::vector<PrefixMatch> AllMatches(const CompatibilityKey& compat,
                                       const TokenSequence& request);
   std::uint64_t CommonPrefixLength(const CompatibilityKey& compat,
@@ -63,10 +78,14 @@ class PrefixIndex {
                                    const TokenSequence& b);
 
   // --- mutation ---
+  // Refused without any change: an empty token sequence, a malformed reference,
+  // text over 1 MiB, more than kMaxPrefixTokens tokens, and what the capacity
+  // has no room for. With auto_evict other prefixes are evicted to make room.
   Result<PrefixRecord> Insert(const CompatibilityKey& compat,
                               const TokenSequence& tokens,
                               const std::vector<StateReference>& refs,
-                              const std::string& provenance);
+                              const std::string& provenance,
+                              InsertReport* report = nullptr);
   Result<void> Invalidate(const PrefixId& id, bool subtree);
   Result<void> InvalidateByCompat(const CompatibilityKey& compat);
   // Remove a prefix and, when cascade, its descendants. Returns removed count.
@@ -83,21 +102,30 @@ class PrefixIndex {
                                                    const PrefixId& b);
 
   // --- composition / slicing (deterministic derived identities) ---
-  Result<PrefixRecord> Slice(const PrefixId& id, std::uint64_t n);
-  Result<PrefixRecord> Append(const PrefixId& id, const TokenSequence& suffix);
+  // The whole length for Slice, or an empty suffix, is the prefix itself.
+  Result<PrefixRecord> Slice(const PrefixId& id, std::uint64_t n, InsertReport* report = nullptr);
+  Result<PrefixRecord> Append(const PrefixId& id, const TokenSequence& suffix, InsertReport* report = nullptr);
   Result<PrefixRecord> Compose(const CompatibilityKey& compat,
-                               const std::vector<PrefixId>& pieces);
-  Result<PrefixRecord> Fork(const PrefixId& id, const TokenSequence& suffix);
+                               const std::vector<PrefixId>& pieces, InsertReport* report = nullptr);
+  Result<PrefixRecord> Fork(const PrefixId& id, const TokenSequence& suffix, InsertReport* report = nullptr);
 
   // --- segmentation ---
   Result<std::vector<PrefixSegment>> Segments(const PrefixId& id);
 
   // --- state references ---
+  // An invalidated prefix takes no references (kInvalidState). `evicted` receives
+  // the prefixes that made room (auto_evict).
   Result<std::vector<StateReference>> AttachState(const PrefixId& id,
-                                                  const StateReference& ref);
+                                                  const StateReference& ref,
+                                                  std::vector<PrefixId>* evicted = nullptr);
+  // Retires the attachment of ref's object. kNotFound when there is none, and
+  // kStaleGeneration when a newer generation than ref's is attached; generation 0
+  // stands for whichever is attached.
   Result<void> RetireState(const PrefixId& id, const StateReference& ref);
+  // Marks every attachment of the object stale. `marked` receives their number.
   Result<void> InvalidateStateByObject(const std::string& ns,
-                                       const std::string& object_id);
+                                       const std::string& object_id,
+                                       std::size_t* marked = nullptr);
 
   // --- capacity / eviction ---
   Result<std::vector<PrefixId>> Evict(const std::size_t target_count);
@@ -107,6 +135,8 @@ class PrefixIndex {
   std::uint64_t ReferenceCount() const;
   std::uint64_t TokenFootprintBytes() const;
   std::uint64_t PrefixTokens() const;
+  std::uint64_t InvalidationCount() const;  // prefixes invalidated so far
+  std::uint64_t EvictionCount() const;      // prefixes evicted or removed so far
 
   // --- statistics ---
   Result<PrefixStatistics> Statistics(const PrefixId& id);

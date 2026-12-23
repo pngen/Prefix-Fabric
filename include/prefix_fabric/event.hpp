@@ -38,13 +38,14 @@ const char* EventTypeName(EventType t);
 struct PrefixEvent {
   EventType type = EventType::kPrefixAdded;
   std::uint64_t sequence = 0;   // monotonically increasing
-  std::int64_t timestamp_ns = 0;
+  std::int64_t timestamp_ns = 0;  // wall clock, nanoseconds since 1970
   PrefixId id;
   std::string detail;
 };
 
-// A bounded subscription. The callback is invoked asynchronously outside the
-// runtime's internal locks so reentrant subscribers cannot deadlock.
+// A subscription. The callback is invoked asynchronously outside the runtime's
+// internal locks so reentrant subscribers cannot deadlock. Events are delivered one
+// at a time and in order.
 struct PrefixSubscription {
   std::uint64_t id = 0;
   std::function<void(const PrefixEvent&)> callback;

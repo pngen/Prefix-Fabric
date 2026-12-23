@@ -30,6 +30,8 @@ bool StateReference::IsWellFormed() const {
 }
 
 std::string StateReference::Key() const {
+  // The first '#' ends the namespace. A namespace with a '#' in it says how long it is.
+  if (ns.find('#') != std::string::npos) return "#" + std::to_string(ns.size()) + "#" + ns + "#" + object_id;
   return ns + "#" + object_id;
 }
 

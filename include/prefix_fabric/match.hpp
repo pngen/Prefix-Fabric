@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "prefix_fabric/id.hpp"
@@ -61,6 +62,10 @@ class PrefixMatch {
 
   const TokenSequence& matched_prefix() const { return matched_prefix_; }
   const TokenSequence& unmatched_suffix() const { return unmatched_suffix_; }
+  // State attached to the matched prefix. Filled by remote lookups; for a local
+  // match ask the store (Get or BuildReusePlan).
+  const std::vector<StateReference>& state_refs() const { return state_refs_; }
+  void set_state_refs(std::vector<StateReference> refs) { state_refs_ = std::move(refs); }
   void set_exact(bool e) { exact_ = e; }
   void set_match(const TokenSequence& mp, const TokenSequence& us) {
     matched_prefix_ = mp;
@@ -81,6 +86,7 @@ class PrefixMatch {
   std::uint64_t matched_count_ = 0;
   TokenSequence matched_prefix_;
   TokenSequence unmatched_suffix_;
+  std::vector<StateReference> state_refs_;
 };
 
 }  // namespace prefix_fabric
