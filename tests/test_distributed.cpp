@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -227,6 +228,32 @@ PF_TEST(Coordinator_SavesWhileItRuns) {
   std::remove(path.c_str());
 }
 
+PF_TEST(Coordinator_SavesWhatItsOwnerChanges) {
+  // Some changes, all state of one object for example, are made on the store itself.
+  const std::string path = "pf_coord_owner.pfx";
+  std::remove(path.c_str());
+  PrefixCoordinator::Options co = Local();
+  co.persistence_path = path;
+  co.save_interval_ms = 50;
+  PrefixCoordinator coord(co);
+  auto port = coord.Start();
+  CHECK(port.is_ok());
+  if (port.is_err()) return;
+  const auto in_file = [&](std::size_t usable) {
+    PrefixStore::Options o; o.ns = "dist"; o.default_compat = Key();
+    PrefixStore s(o);
+    if (s.LoadFromFile(path).is_err()) return false;
+    const auto plan = s.BuildReusePlan({1, 2, 3});
+    return plan.matched && plan.usable_refs.size() == usable;
+  };
+  CHECK(coord.Store().Add(Key(), {1, 2, 3}, {Ref("a")}).is_ok());
+  CHECK(Within(10000, [&] { return in_file(1); }));
+  CHECK(coord.Store().InvalidateStateByObject("kv", "a").is_ok());
+  CHECK(Within(10000, [&] { return in_file(0); }));
+  coord.Stop();
+  std::remove(path.c_str());
+}
+
 PF_TEST(Coordinator_RefusesAFileItCannotRead) {
   const std::string path = "pf_coord_broken.pfx";
   const std::string text = "this is not an index";
@@ -317,6 +344,61 @@ PF_TEST(Coordinator_NewBootReplacesTheOldOne) {
   CHECK(Is(old_boot.Heartbeat(), ErrorCode::kNetworkError));
   CHECK(new_boot.Heartbeat().is_ok());
   CHECK(coord.Stats().value().total_stale_authority_rejections >= 2);
+}
+
+PF_TEST(Coordinator_AReplacedNodeThatWasGoneStaysOut) {
+  PrefixCoordinator coord(Local());
+  auto port = coord.Start();
+  CHECK(port.is_ok());
+  if (port.is_err()) return;
+  PrefixClient old_boot(To(port.value())), new_boot(To(port.value()));
+  CHECK(old_boot.Connect("boot-1", "n1").is_ok());
+  // Its connection ends, and it may come back as long as nobody took the name.
+  old_boot.Close();
+  CHECK(Within(5000, [&] { return coord.NodeCount() == 0; }));
+  CHECK(old_boot.Connect("boot-1", "n1").is_ok());
+  old_boot.Close();
+  CHECK(Within(5000, [&] { return coord.NodeCount() == 0; }));
+  CHECK(new_boot.Connect("boot-2", "n1").is_ok());
+  CHECK(Is(old_boot.Connect("boot-1", "n1"), ErrorCode::kStaleAuthority));
+  CHECK(new_boot.Heartbeat().is_ok());
+}
+
+PF_TEST(Coordinator_NothingOfAReplacedNodeComesLate) {
+  // What the old node was asked to be served is done before the new one has its answer,
+  // or not at all. The registration falls into different parts of a long publish.
+  PrefixCoordinator coord(Local());
+  auto port = coord.Start();
+  CHECK(port.is_ok());
+  if (port.is_err()) return;
+  std::mutex m;
+  std::vector<EventType> seen;
+  auto h = coord.Store().Subscribe([&](const PrefixEvent& e) { std::lock_guard<std::mutex> lk(m); seen.push_back(e.type); },
+                                   {EventType::kPrefixAdded, EventType::kOwnershipTransfer});
+  CHECK(h.is_ok());
+  TokenSequence tokens(400000, 7);
+  auto whole = std::chrono::steady_clock::duration::zero();
+  for (int round = 0; round <= 8; ++round) {
+    const std::string n = std::to_string(round);
+    PrefixClient old_boot(To(port.value(), 60000)), new_boot(To(port.value(), 60000));
+    CHECK(old_boot.Connect("old-" + n, "n").is_ok());
+    tokens[0] = static_cast<TokenId>(100 + round);
+    if (round == 0) {  // how long one takes
+      const auto t0 = Clock::now();
+      CHECK(old_boot.Publish(Key(), tokens).is_ok());
+      whole = Clock::now() - t0;
+      continue;
+    }
+    coord.Store().DrainEvents();
+    { std::lock_guard<std::mutex> lk(m); seen.clear(); }
+    std::thread publish([&] { (void)old_boot.Publish(Key(), tokens); });
+    std::this_thread::sleep_for(whole * round / 9);
+    CHECK(new_boot.Connect("new-" + n, "n").is_ok());
+    publish.join();
+    coord.Store().DrainEvents();
+    std::lock_guard<std::mutex> lk(m);
+    CHECK(!seen.empty() && seen.back() == EventType::kOwnershipTransfer);
+  }
 }
 
 PF_TEST(Client_EveryOperationIsAnswered) {

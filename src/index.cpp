@@ -177,6 +177,7 @@ struct PrefixIndex::Impl {
   std::atomic<std::uint64_t> snapshots_{0};
   std::atomic<std::uint64_t> total_invalidations_{0};
   std::atomic<std::uint64_t> total_evictions_{0};
+  std::atomic<std::uint64_t> changes_{0};  // raised under the lock of the shard that changes
   std::atomic<std::uint64_t> g_prefixes_{0}, g_segments_{0}, g_refs_{0},
       g_nodes_{0}, g_tokens_{0}, g_footprint_{0};
 
@@ -185,6 +186,9 @@ struct PrefixIndex::Impl {
   };
 
   explicit Impl(const IndexConfig& c) : cfg(c) {
+    // MinGW sets a shared_mutex up at its first use, and that must not be a use by two
+    // threads at once: one of them would go on without the lock.
+    { std::lock_guard<std::shared_mutex> first_use(id_mtx_); }
     // A zero bound means "the default bound" (policy.hpp), never "nothing is allowed".
     const CapacityPolicy d = CapacityPolicy::Defaults();
     CapacityPolicy& p = cfg.capacity;
@@ -231,6 +235,7 @@ struct PrefixIndex::Impl {
     g_refs_ += after.refs - before.refs - held.refs;
     g_tokens_ += after.tokens - before.tokens - held.tokens;
     g_footprint_ += after.footprint - before.footprint - held.footprint;
+    ++changes_;
   }
   static bool TryAdd(std::atomic<std::uint64_t>& c, std::uint64_t add, std::uint64_t limit) {
     if (add == 0) return true;
@@ -286,26 +291,36 @@ struct PrefixIndex::Impl {
     if (need.tokens > cap.max_token_index_footprint / 4u) return "token capacity reached";
     return nullptr;
   }
-  // Evicts, one prefix at a time, until `need` more fits under every bound. `keep`
+  // What `n` and the prefixes above it take: eviction leaves these when it keeps `n`.
+  static Counts KeptWith(const TreeNode* n) {
+    Counts c;
+    c.nodes = 1;  // the root
+    for (; n->parent; n = n->parent) {
+      c.nodes += 1; c.prefixes += 1; c.segments += n->segments.size();
+      c.refs += n->state_refs.size(); c.tokens += n->token_count;
+    }
+    return c;
+  }
+  // Evicts something when `need` more does not fit under every bound. What is needed
+  // depends on what is stored, so the caller works it out again and repeats. `keep`
   // is left alone. Returns the bound that stays full, or nullptr. No locks held.
   const char* MakeRoom(const Counts& need, const PrefixId& keep, std::vector<PrefixId>& evicted) {
-    for (;;) {
-      const CapacityPolicy& cap = cfg.capacity;
-      auto over = [](std::uint64_t have, std::uint64_t add, std::uint64_t limit) -> std::uint64_t {
-        return have + add > limit ? have + add - limit : 0;
-      };
-      const std::uint64_t prefixes = std::max(over(g_prefixes_.load(), need.prefixes, PrefixLimit()),
-                                              over(g_nodes_.load(), need.nodes, cap.max_nodes_total));
-      const std::uint64_t refs = over(g_refs_.load(), need.refs, cap.max_state_references);
-      const bool other = over(g_segments_.load(), need.segments, cap.max_segments) ||
-                         over(g_tokens_.load(), need.tokens, cap.max_token_index_footprint / 4u);
-      if (!prefixes && !refs && !other) return nullptr;
-      const std::uint64_t count = prefixes ? prefixes : 1;
-      auto gone = EvictPrefixes(static_cast<std::size_t>(count), &keep, !prefixes && !other);
-      if (gone.empty())
-        return prefixes ? "prefix capacity reached" : refs ? "reference capacity reached" : "segment or token capacity reached";
-      evicted.insert(evicted.end(), gone.begin(), gone.end());
-    }
+    const CapacityPolicy& cap = cfg.capacity;
+    auto over = [](std::uint64_t have, std::uint64_t add, std::uint64_t limit) -> std::uint64_t {
+      return have + add > limit ? have + add - limit : 0;
+    };
+    const std::uint64_t prefixes = std::max(over(g_prefixes_.load(), need.prefixes, PrefixLimit()),
+                                            over(g_nodes_.load(), need.nodes, cap.max_nodes_total));
+    const std::uint64_t refs = over(g_refs_.load(), need.refs, cap.max_state_references);
+    const bool other = over(g_segments_.load(), need.segments, cap.max_segments) ||
+                       over(g_tokens_.load(), need.tokens, cap.max_token_index_footprint / 4u);
+    if (!prefixes && !refs && !other) return nullptr;
+    const std::uint64_t count = prefixes ? prefixes : 1;
+    auto gone = EvictPrefixes(static_cast<std::size_t>(count), &keep, !prefixes && !other);
+    if (gone.empty())
+      return prefixes ? "prefix capacity reached" : refs ? "reference capacity reached" : "segment or token capacity reached";
+    evicted.insert(evicted.end(), gone.begin(), gone.end());
+    return nullptr;
   }
 
   Trie* FindTree(Shard& s, const std::string& key) {
@@ -346,11 +361,11 @@ struct PrefixIndex::Impl {
   }
 
   std::vector<PrefixSegment> ComputeSegmentsFor(const CompatibilityKey& compat,
-                                                const TokenSequence& full) const {
+                                                const TokenSequence& full, Generation gen) const {
     std::vector<PrefixSegment> segs;
     if (full.empty()) {
       PrefixSegment s;
-      s.token_offset = 0; s.token_count = 0; s.generation = 1; s.active = true;
+      s.token_offset = 0; s.token_count = 0; s.generation = gen; s.active = true;
       s.content_hash = ComputeSegmentContentHash(cfg.ns, compat, full, 0, 0);
       s.id = PrefixId::FromContentHash(s.content_hash);
       segs.push_back(std::move(s));
@@ -360,7 +375,7 @@ struct PrefixIndex::Impl {
     while (off < full.size()) {
       const std::uint64_t len = NextCut(off, full.size()) - off;
       PrefixSegment s;
-      s.token_offset = off; s.token_count = len; s.generation = 1; s.active = true;
+      s.token_offset = off; s.token_count = len; s.generation = gen; s.active = true;
       s.content_hash = ComputeSegmentContentHash(cfg.ns, compat, full, off, len);
       s.id = PrefixId::FromContentHash(s.content_hash);
       off += len;
@@ -408,6 +423,15 @@ struct PrefixIndex::Impl {
   }
 
   static bool IsStale(const StateReference& r) { return r.freshness_ts && *r.freshness_ts == 0; }
+
+  // An invalidated prefix and its segments are inactive under a new generation, and
+  // what is attached to it is stale, timestamped or not.
+  static void Deactivate(TreeNode* n) {
+    n->active = false;
+    n->generation += 1;
+    for (auto& s : n->segments) { s.active = false; s.generation = n->generation; }
+    for (auto& r : n->state_refs) r.freshness_ts = std::uint64_t{0};
+  }
 
   // How many of `refs` would become new attachments on a node that holds `have`.
   static std::uint64_t NewRefCount(const std::vector<StateReference>* have,
@@ -490,7 +514,7 @@ struct PrefixIndex::Impl {
                    const std::string& provenance, std::size_t shard, InsertReport& rep) {
     n->provenance = provenance;
     RefreshIdentity(t, n);
-    n->segments = ComputeSegmentsFor(t->compat, Full(n));
+    n->segments = ComputeSegmentsFor(t->compat, Full(n), n->generation);
     rep.attached_refs += AddStateRefs(t, n, refs);
     t->nodes += 1;
     t->segments += static_cast<std::uint64_t>(n->segments.size());
@@ -526,7 +550,7 @@ struct PrefixIndex::Impl {
         rep.attached_refs += AddStateRefs(t, node, refs);
         if (!provenance.empty()) node->provenance = provenance;
         const std::uint64_t had = static_cast<std::uint64_t>(node->segments.size());
-        node->segments = ComputeSegmentsFor(t->compat, Full(node));
+        node->segments = ComputeSegmentsFor(t->compat, Full(node), node->generation);
         t->segments += static_cast<std::uint64_t>(node->segments.size()) - had;
         node->stats.last_access_ns = ++access_clock_;
         return node;
@@ -898,7 +922,7 @@ PrefixMatch PrefixIndex::ExactMatch(const CompatibilityKey& compat,
   TreeNode* node = wr.node;
   // Exact hit requires the walked node's full sequence to equal the request
   // (i.e. the whole request was consumed) and the node to be active.
-  if (!node || node->token_count != request.size() || !node->active) return PrefixMatch::None();
+  if (!node || node->token_count == 0 || node->token_count != request.size() || !node->active) return PrefixMatch::None();
   const TokenSequence& full = impl.Full(node);
   if (!TokensEqual(full, request)) return PrefixMatch::None();
   node->stats.lookup_count += 1;
@@ -1006,7 +1030,7 @@ Result<PrefixRecord> PrefixIndex::Insert(const CompatibilityKey& compat,
   // Work out exactly what this insert adds and take that room before anything
   // changes, so a bound is never passed and a refused insert leaves nothing behind.
   for (;;) {
-    Impl::Counts need;
+    Impl::Counts need, least;
     const char* full = nullptr;
     {
       auto& sh = impl.ShardAt(shard);
@@ -1029,11 +1053,20 @@ Result<PrefixRecord> PrefixIndex::Insert(const CompatibilityKey& compat,
         impl.Settle(before, need, Impl::CountsOf(t));
         return impl.MaterializeRecord(t, n);
       }
+      // What the index holds at least once the prefix is in it. One that is stored
+      // already stays with what is attached to it and to the prefixes above it.
+      least = impl.PlanInsert(nullptr, tokens, refs);
+      if (t) {
+        if (auto it = t->by_id.find(self); it != t->by_id.end()) {
+          least = Impl::KeptWith(it->second);
+          least.segments += need.segments;
+          least.refs += need.refs;
+        }
+      }
     }
     if (!impl.cfg.eviction.auto_evict) return R::Err(Error{ErrorCode::kCapacityExceeded, full});
-    // Nothing is evicted for a prefix that an empty index could not hold either.
-    if (const char* never = impl.NeverFits(impl.PlanInsert(nullptr, tokens, refs)))
-      return R::Err(Error{ErrorCode::kCapacityExceeded, never});
+    // Nothing is evicted for what does not fit when everything else is gone.
+    if (const char* never = impl.NeverFits(least)) return R::Err(Error{ErrorCode::kCapacityExceeded, never});
     if (const char* still = impl.MakeRoom(need, self, rep.evicted))
       return R::Err(Error{ErrorCode::kCapacityExceeded, still});
   }
@@ -1058,12 +1091,11 @@ Result<void> PrefixIndex::Invalidate(const PrefixId& id, bool subtree) {
   }
   for (TreeNode* c : targets) {
     if (c->active) {
-      c->active = false;
-      c->generation += 1;
-      for (auto& r : c->state_refs) r.freshness_ts = std::uint64_t{0};  // stale, timestamped or not
+      Impl::Deactivate(c);
       ++impl.total_invalidations_;
     }
   }
+  ++impl.changes_;
   return Result<void>::Ok();
 }
 
@@ -1080,12 +1112,12 @@ Result<void> PrefixIndex::InvalidateByCompat(const CompatibilityKey& compat) {
   while (!stack.empty()) {
     TreeNode* n = stack.back(); stack.pop_back();
     if (n->active) {
-      n->active = false; n->generation += 1;
-      for (auto& r : n->state_refs) r.freshness_ts = std::uint64_t{0};  // stale
+      Impl::Deactivate(n);
       ++impl.total_invalidations_;
     }
     for (auto& c : n->children) stack.push_back(c.get());
   }
+  ++impl.changes_;
   return Result<void>::Ok();
 }
 
@@ -1299,6 +1331,7 @@ Result<std::vector<StateReference>> PrefixIndex::AttachState(const PrefixId& id,
   if (auto ok = CheckRef(ref); ok.is_err()) return R::Err(ok.error());
   auto& impl = *impl_;
   for (;;) {
+    bool never = false;
     {
       IdEntry loc;
       if (!impl.FindIdEntry(id, loc)) return R::Err(Error{ErrorCode::kNotFound, "no such prefix"});
@@ -1328,8 +1361,10 @@ Result<std::vector<StateReference>> PrefixIndex::AttachState(const PrefixId& id,
         impl.Settle(before, held, Impl::CountsOf(t));
         return R::Ok(n->state_refs);
       }
+      // Nothing is evicted when the references that stay with this prefix fill the bound.
+      never = Impl::KeptWith(n).refs >= impl.cfg.capacity.max_state_references;
     }
-    if (!impl.cfg.eviction.auto_evict) return R::Err(Error{ErrorCode::kCapacityExceeded, "reference capacity reached"});
+    if (never || !impl.cfg.eviction.auto_evict) return R::Err(Error{ErrorCode::kCapacityExceeded, "reference capacity reached"});
     Impl::Counts need;
     need.refs = 1;
     std::vector<PrefixId> unused;
@@ -1375,7 +1410,8 @@ Result<void> PrefixIndex::InvalidateStateByObject(const std::string& ns,
         auto& vec = n->state_refs;
         for (std::size_t k = 0; k < vec.size(); ++k) {
           if (vec[k].ns == ns && vec[k].object_id == object_id) {
-            vec[k].generation += 1;
+            // Once: the owner's next generation must not count as an older one.
+            if (!Impl::IsStale(vec[k])) vec[k].generation += 1;
             vec[k].freshness_ts = std::uint64_t{0};  // stale, timestamped or not
             if (marked) ++*marked;
           }
@@ -1383,6 +1419,7 @@ Result<void> PrefixIndex::InvalidateStateByObject(const std::string& ns,
       }
     }
   }
+  ++impl.changes_;
   return Result<void>::Ok();
 }
 
@@ -1401,6 +1438,7 @@ std::uint64_t PrefixIndex::TokenFootprintBytes() const { return impl_->g_footpri
 std::uint64_t PrefixIndex::PrefixTokens() const { return impl_->g_tokens_.load(); }
 std::uint64_t PrefixIndex::InvalidationCount() const { return impl_->total_invalidations_.load(); }
 std::uint64_t PrefixIndex::EvictionCount() const { return impl_->total_evictions_.load(); }
+std::uint64_t PrefixIndex::ChangeCount() const { return impl_->changes_.load(); }
 
 // ---- statistics ----
 Result<PrefixStatistics> PrefixIndex::Statistics(const PrefixId& id) {
@@ -1698,10 +1736,15 @@ Result<std::size_t> PrefixIndex::DeserializeBinary(std::string_view bytes,
     live.g_prefixes_ = st.g_prefixes_.load(); live.g_segments_ = st.g_segments_.load();
     live.g_refs_ = st.g_refs_.load(); live.g_nodes_ = st.g_nodes_.load();
     live.g_tokens_ = st.g_tokens_.load(); live.g_footprint_ = st.g_footprint_.load();
+    ++live.changes_;
   }
   if (live.cfg.eviction.auto_evict) {
     std::vector<PrefixId> evicted;
-    live.MakeRoom(Impl::Counts{}, PrefixId{}, evicted);
+    std::size_t had = 0;
+    do {
+      had = evicted.size();
+      live.MakeRoom(Impl::Counts{}, PrefixId{}, evicted);
+    } while (evicted.size() != had);
   }
   return Result<std::size_t>::Ok(live.g_prefixes_.load());
 }
@@ -1719,6 +1762,7 @@ void PrefixIndex::Clear() {
   }
   impl.g_prefixes_ = 0; impl.g_segments_ = 0; impl.g_refs_ = 0;
   impl.g_nodes_ = 0; impl.g_tokens_ = 0; impl.g_footprint_ = 0;
+  ++impl.changes_;
 }
 
 std::uint64_t PrefixSnapshot::SizeBytesApprox() const {

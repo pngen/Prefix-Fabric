@@ -92,13 +92,23 @@ Result<void> ReadFile(const std::string& path, std::string& out, std::uint64_t m
   std::wstring wide;
   if (!ToWide(path, wide)) return Io("the path is not valid UTF-8");
   // Sharing deletion lets a saver replace the file while it is read here.
-  HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  // At the moment of the replacement itself an open is refused, so it waits like a saver does.
+  HANDLE h = INVALID_HANDLE_VALUE;
+  DWORD refused = 0;
+  for (int attempt = 0;; ++attempt) {
+    h = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) break;
+    refused = GetLastError();
+    if (!Transient(refused) || attempt >= 100) break;
+    const DWORD attr = GetFileAttributesW(wide.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) break;
+    Sleep(20);
+  }
   if (h == INVALID_HANDLE_VALUE) {
-    const DWORD e = GetLastError();
-    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+    if (refused == ERROR_FILE_NOT_FOUND || refused == ERROR_PATH_NOT_FOUND)
       return Result<void>::Err(Error{ErrorCode::kNotFound, "no such file: " + path});
-    return Io(LastError("cannot open the file", e));
+    return Io(LastError("cannot open the file", refused));
   }
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(h, &sz)) {

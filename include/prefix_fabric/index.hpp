@@ -137,6 +137,7 @@ class PrefixIndex {
   std::uint64_t PrefixTokens() const;
   std::uint64_t InvalidationCount() const;  // prefixes invalidated so far
   std::uint64_t EvictionCount() const;      // prefixes evicted or removed so far
+  std::uint64_t ChangeCount() const;        // grows with every change of what a save writes
 
   // --- statistics ---
   Result<PrefixStatistics> Statistics(const PrefixId& id);

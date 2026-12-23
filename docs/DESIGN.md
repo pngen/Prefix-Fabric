@@ -204,7 +204,7 @@ A coordinator with a `persistence_path` loads the file at its first start. A mis
 The directory accepts a request only from a node it knows:
 
 - **Boot id.** A node registers with a boot id, by default 128 random bits chosen when the `PrefixNode` is made, and a name. Every request carries the boot id. One that is not registered is answered with `kStaleAuthority`.
-- **One boot id per name.** When a node registers under a name that another boot id holds, the new one takes over (`kOwnershipTransfer`). The old boot id is refused from then on, also when it tries to register again. The coordinator remembers the last 65536 replaced boot ids.
+- **One boot id per name.** When a node registers under a name that another boot id holds, the new one takes over (`kOwnershipTransfer`). The old boot id is refused from then on, also when it tries to register again, and also when its connection had already ended. The coordinator remembers the last 65536 replaced boot ids and the last boot id of 65536 names.
 - **Connection.** A registration ends when the connection that made it closes (`kRemoteNodeLeave`), so a node that is gone holds no authority.
 - **Coordinator epoch.** Each start of the coordinator has a larger epoch number, taken from the clock, and begins without registrations. The reply to a registration tells the epoch. A `PrefixNode` registers again by itself when its connection was lost, except after it was replaced.
 

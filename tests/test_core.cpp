@@ -403,6 +403,20 @@ PF_TEST(StateReference_InvalidatedObjectIsNotUsable) {
   CHECK_EQ(plan.stale_refs.size(), 1u);
 }
 
+PF_TEST(StateReference_InvalidatedTwiceTakesTheNextGeneration) {
+  auto c = Compat("m1");
+  PrefixStore store(Opts(c));
+  auto r = store.Add(c, {5, 6, 7}, {Ref("blk-1", 1)});
+  CHECK(r.is_ok());
+  if (!r.is_ok()) return;
+  CHECK(store.InvalidateStateByObject("kv", "blk-1").is_ok());
+  CHECK(store.InvalidateStateByObject("kv", "blk-1").is_ok());
+  // The invalidated generation stays refused; the one the owner makes next is current.
+  CHECK(store.AttachState(r.value().id, Ref("blk-1", 1)).is_err());
+  CHECK(store.AttachState(r.value().id, Ref("blk-1", 2)).is_ok());
+  CHECK_EQ(store.BuildReusePlan({5, 6, 7, 8}).usable_refs.size(), 1u);
+}
+
 PF_TEST(StateReference_GenerationSupersedes) {
   auto c = Compat("m1");
   PrefixStore::Options o = Opts(c);
@@ -453,6 +467,35 @@ PF_TEST(Invalidated_PrefixCanBeAddedAgain) {
   CHECK_EQ(plan.usable_refs.size(), 1u);
   if (plan.usable_refs.size() == 1) CHECK(plan.usable_refs[0].object_id == "blk-new");
   CHECK_EQ(store.ReferenceCount(), 1u);
+}
+
+PF_TEST(Invalidated_SegmentsAreInactive) {
+  auto c = Compat("m1");
+  PrefixStore store(Opts(c));
+  auto r = store.Add(c, {5, 6, 7});
+  CHECK(r.is_ok());
+  if (!r.is_ok()) return;
+  const PrefixId id = r.value().id;
+  const auto first = store.Segments(id).value().at(0);
+  CHECK(first.active);
+  CHECK(store.Invalidate(id).is_ok());
+  const auto gone = store.Segments(id).value().at(0);
+  CHECK(!gone.active);
+  CHECK(gone.generation > first.generation);
+  CHECK(store.Add(c, {5, 6, 7}).is_ok());
+  const auto again = store.Segments(id).value().at(0);
+  CHECK(again.active);
+  CHECK(again.generation > gone.generation);
+  CHECK(store.InvalidateByCompat(c).is_ok());
+  CHECK(!store.Segments(id).value().at(0).active);
+}
+
+PF_TEST(ExactMatch_NoTokensMatchNothing) {
+  auto c = Compat("m1");
+  PrefixStore store(Opts(c));
+  CHECK(store.Add(c, {1, 2}).is_ok());
+  CHECK(!store.ExactMatch({}).is_matched());
+  CHECK(!store.LongestPrefixMatch({}).is_matched());
 }
 
 PF_TEST(Lineage_AnswersDoNotDependOnHistory) {

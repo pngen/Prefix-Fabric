@@ -94,6 +94,7 @@ struct PrefixStore::Impl {
   // callback leaves them something to return to.
   std::shared_ptr<Hub> hub = std::make_shared<Hub>();
   std::thread dispatch_thread;
+  std::mutex save_mtx;  // one save at a time, so an older state never lands last
 
   // Runtime aggregate statistics (observability only).
   std::atomic<std::uint64_t> total_lookups{0}, total_hits{0}, total_exact{0},
@@ -421,6 +422,7 @@ PrefixSnapshot PrefixStore::Snapshot(const CompatibilityKey* compat_filter) { re
 std::string PrefixStore::DebugDump() const { return impl_->index->DebugDump(); }
 
 Result<void> PrefixStore::SaveToFile(const std::string& path) {
+  std::lock_guard<std::mutex> lk(impl_->save_mtx);
   const std::string blob = impl_->index->SerializeBinary();
   Result<void> r;
   if (blob.size() > impl_->index->Capacity().max_serialized_object_bytes)

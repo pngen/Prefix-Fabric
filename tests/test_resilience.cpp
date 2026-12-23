@@ -235,6 +235,48 @@ PF_TEST(Evict_NothingForWhatCannotFit) {
   CHECK_EQ(s.PrefixCount(), 8u);
 }
 
+PF_TEST(Evict_MakesRoomForABranch) {
+  // Next to a stored prefix the new one needs a common part as well. When the stored
+  // one makes room, it does not.
+  PrefixStore::Options o = Opts();
+  o.eviction.auto_evict = true;
+  o.eviction.max_prefixes = 1;
+  PrefixStore s(o);
+  CHECK(s.Add(Key(), {1, 2, 3}).is_ok());
+  CHECK(s.Add(Key(), {1, 2, 4}).is_ok());
+  CHECK_EQ(s.PrefixCount(), 1u);
+  CHECK(s.ExactMatch({1, 2, 4}).is_matched());
+  // The same under the token bound, and what fits beside it stays.
+  PrefixStore::Options b = Opts();
+  b.eviction.auto_evict = true;
+  b.eviction.policy = EvictionPolicy::kLruRecency;
+  b.capacity.max_token_index_footprint = 4 * sizeof(TokenId);
+  PrefixStore t(b);
+  CHECK(t.Add(Key(), {1, 2, 3}).is_ok());
+  CHECK(t.Add(Key(), {9}).is_ok());
+  CHECK(t.Add(Key(), {1, 2, 4}).is_ok());
+  CHECK(t.ExactMatch({1, 2, 4}).is_matched());
+  CHECK(t.ExactMatch({9}).is_matched());
+}
+
+PF_TEST(Evict_NothingForAReferenceThatCannotFit) {
+  PrefixStore::Options o = Opts();
+  o.eviction.auto_evict = true;
+  o.capacity.max_state_references = 1;
+  PrefixStore s(o);
+  auto a = s.Add(Key(), {1}, {Ref("a")});
+  CHECK(a.is_ok());
+  CHECK(s.Add(Key(), {2}).is_ok());
+  CHECK(s.Add(Key(), {3}).is_ok());
+  // The one reference there is room for is on the prefix itself, which stays.
+  CHECK(Is(s.AttachState(a.value().id, Ref("b")), ErrorCode::kCapacityExceeded));
+  CHECK(Is(s.Add(Key(), {1}, {Ref("b")}), ErrorCode::kCapacityExceeded));
+  CHECK_EQ(s.PrefixCount(), 3u);
+  // For another prefix it makes room.
+  CHECK(s.Add(Key(), {2}, {Ref("b")}).is_ok());
+  CHECK_EQ(s.PrefixCount(), 2u);
+}
+
 PF_TEST(Remove_CountsEveryPrefix) {
   PrefixStore s(Opts());
   auto a = s.Add(Key(), {1});
@@ -442,6 +484,30 @@ PF_TEST(Save_ManyAtOnce) {
   for (const auto& e : std::filesystem::directory_iterator(dir)) { (void)e; ++files; }
   CHECK_EQ(files, 1u);
   std::filesystem::remove_all(dir);
+}
+
+PF_TEST(Save_NewestStateStays) {
+  // A save that was answered holds what was stored before it, also when others that
+  // began earlier end later.
+  const std::string path = "pf_res_newest.pfx";
+  PrefixStore s(Opts());
+  int lost = 0;
+  std::atomic<int> failed{0};
+  for (TokenId i = 0; i < 40; ++i) {
+    std::atomic<int> started{0};
+    std::vector<std::thread> older;
+    for (int t = 0; t < 4; ++t) older.emplace_back([&] { ++started; if (s.SaveToFile(path).is_err()) ++failed; });
+    while (started.load() < 4) std::this_thread::yield();
+    CHECK(s.Add(Key(), {i}).is_ok());
+    CHECK(s.SaveToFile(path).is_ok());
+    for (auto& t : older) t.join();
+    PrefixStore back(Opts());
+    CHECK(back.LoadFromFile(path).is_ok());
+    if (!back.ExactMatch({i}).is_matched()) ++lost;
+  }
+  CHECK_EQ(lost, 0);
+  CHECK_EQ(failed.load(), 0);
+  std::remove(path.c_str());
 }
 
 PF_TEST(Save_FailureLeavesNothingBehind) {
